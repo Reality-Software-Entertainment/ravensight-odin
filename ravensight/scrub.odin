@@ -35,6 +35,7 @@
 package ravensight
 
 import "core:strings"
+import "core:unicode/utf8"
 
 when ODIN_TEST {
 	// Scrubs so far. Tests only: proves a capped capture is never scrubbed.
@@ -340,7 +341,8 @@ is_path_name_byte :: proc(c: u8) -> bool {
 // 4a. C:\Users\<name> or C:\Documents and Settings\<name>, either slash
 @(private)
 match_home_windows :: proc(s: string, i: int) -> (int, string, bool, int) {
-	if !is_alpha_byte(s[i]) || !boundary_before(s, i) || i + 9 >= len(s) {
+	// No word boundary before the drive letter, as on the server: `1C:\Users\ann`.
+	if !is_alpha_byte(s[i]) || i + 9 >= len(s) {
 		return 0, "", false, 0
 	}
 	if s[i + 1] != ':' || (s[i + 2] != '\\' && s[i + 2] != '/') {
@@ -588,20 +590,45 @@ is_word_part :: proc(p: string) -> bool {
 	return true
 }
 
-// Split on '_' or '-', every part empty or a word part.
+// Split on '_' or '-', every part empty or a word part. A path piece
+// (`allow_empty` false) has no empty part: no doubled, leading or trailing
+// separator, as in version 6.
 @(private)
-is_words :: proc(text: string) -> bool {
+is_words :: proc(text: string, allow_empty := true) -> bool {
 	start := 0
 	for i in 0 ..= len(text) {
 		if i < len(text) && text[i] != '_' && text[i] != '-' {
 			continue
 		}
-		if i > start && !is_word_part(text[start:i]) {
+		if i == start {
+			if !allow_empty {
+				return false
+			}
+		} else if !is_word_part(text[start:i]) {
 			return false
 		}
 		start = i + 1
 	}
 	return true
+}
+
+// A combining mark (U+0300-036F, U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF,
+// U+FE20-FE2F) decoded from the UTF-8 at `at`.
+@(private)
+is_combining_mark_at :: proc(s: string, at: int) -> bool {
+	if at >= len(s) {
+		return false
+	}
+	r, _ := utf8.decode_rune_in_string(s[at:])
+	return (r >= 0x0300 && r <= 0x036F) || (r >= 0x1AB0 && r <= 0x1AFF) ||
+		(r >= 0x1DC0 && r <= 0x1DFF) || (r >= 0x20D0 && r <= 0x20FF) || (r >= 0xFE20 && r <= 0xFE2F)
+}
+
+// A '(' at `at` that opens a call: a combining mark right after it fails
+// closed, so it is not a call.
+@(private)
+is_call_at :: proc(s: string, at: int) -> bool {
+	return at < len(s) && s[at] == '(' && !is_combining_mark_at(s, at + 1)
 }
 
 // A name: no digit, no '/', made of words, where code names sit: followed by
@@ -613,7 +640,7 @@ is_name_run :: proc(s: string, i: int, n: int) -> bool {
 		return false
 	}
 	end := i + n
-	call := (end < len(s) && s[end] == '(') || (end + 1 < len(s) && s[end] == ' ' && s[end + 1] == '(')
+	call := is_call_at(s, end) || (end < len(s) && s[end] == ' ' && is_call_at(s, end + 1))
 	member := (i >= 1 && s[i - 1] == '.') || (i >= 2 && s[i - 2] == ':' && s[i - 1] == ':')
 	return call || member
 }
@@ -641,7 +668,7 @@ is_path_run :: proc(s: string, i: int, n: int) -> bool {
 	}
 	rest := run
 	for piece in strings.split_iterator(&rest, "/") {
-		if len(piece) >= 32 || !is_words(piece) {
+		if len(piece) > 0 && (len(piece) >= 32 || !is_words(piece, allow_empty = false)) {
 			return false
 		}
 	}

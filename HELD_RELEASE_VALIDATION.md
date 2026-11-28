@@ -31,7 +31,7 @@ the server contract. Regression coverage distinguishes those cases. Publishing r
 ## 0.7.1: scrub contract version 7 and log severity (November 28, 2026)
 
 Branch `feat/scrub-v7`. `ravensight/testdata/scrub-vectors.json` is version 7
-(59 cases); the new cases failed on the version 6 code and pass now, and a
+(68 cases); the new cases failed on the version 6 code and pass now, and a
 second scrub of each changes nothing. `.Error` lines are captured with
 `rs_severity` `error`; a full inbox or boot buffer keeps the earliest log
 errors and lets only a critical capture replace one. `odin test ravensight`:
