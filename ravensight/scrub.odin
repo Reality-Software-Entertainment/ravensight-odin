@@ -15,12 +15,16 @@
 //   5. An IPv4 address becomes [ip]; so does an IPv6 address written in
 //      full (eight groups) or compressed with ::. An IPv6 match must have a
 //      digit, so `Face::Add` is left alone.
-//   6. A run of 32 or more characters from [A-Za-z0-9+/=_-] with at least
-//      one digit in it becomes [token], unless it has a '/' and every piece
-//      between slashes is empty or a path word (snake or kebab case, Pascal
-//      case, or 1 to 6 upper-case letters and digits) under 32 characters.
-//      The digit rule keeps long snake_case procedure names; the path rule
-//      keeps file paths while a secret with slashes in it is still caught.
+//   6. A run of 32 or more characters from [A-Za-z0-9+/=_-] becomes
+//      [token] unless it is a name or a path (contract version 7). A name has
+//      no digit or '/', is made of words, and sits where code names sit:
+//      followed by '(' or ' (', or right after '.' or '::'. A path has a '/',
+//      every piece empty or under 32 characters and made of words, and
+//      starts with '/' or is followed by a real extension ('.', 1 to 6
+//      letters or digits, then the end or a byte outside the run alphabet).
+//      A word part is under 32 characters, lower case, CamelCase or an
+//      acronym, with its digits at the end (at most 4), and an all caps
+//      part with a digit is at most 3 characters.
 //
 // Pure: no I/O, no clock, no state. scrub(scrub(x)) == scrub(x). Every
 // matcher is a hand-written scan that keeps the leftmost-first meaning of
@@ -519,32 +523,39 @@ is_upper_byte :: proc(c: u8) -> bool {
 	return c >= 'A' && c <= 'Z'
 }
 
-// A piece of a path between slashes that reads as a word: empty, or one or
-// more parts joined by '_' or '-' (`BP_Player_Controller_2026`), each part
-// lower case (`inventory`), Pascal case (`InventorySlot2`), or an acronym of
-// 1 to 6 capitals or digits (`UI`, `V2`).
+// Contract version 7, ported from the server's rule 6. A word part is under
+// 32 characters and lower case (`inventory`), CamelCase (`InventorySlot2`)
+// or an acronym of 1 to 6 capitals or digits (`UI`, `UE5`). Its digits are
+// one run of at most 4 at its end (so `abc123def456` is not a word), and an
+// all caps part with both a capital and a digit is at most 3 characters
+// (`UE5` and `X86` are words, `AB12` is not).
 @(private)
-is_path_word :: proc(p: string) -> bool {
-	if len(p) == 0 {
-		return true
-	}
-	start := 0
-	for i in 0 ..= len(p) {
-		if i < len(p) && p[i] != '_' && p[i] != '-' {
-			continue
-		}
-		if !is_path_part(p[start:i]) {
-			return false
-		}
-		start = i + 1
-	}
-	return true
-}
-
-@(private)
-is_path_part :: proc(p: string) -> bool {
-	if len(p) == 0 {
+is_word_part :: proc(p: string) -> bool {
+	if len(p) == 0 || len(p) >= 32 {
 		return false
+	}
+	// ^[^0-9]*[0-9]{0,4}$
+	digits := 0
+	for digits < len(p) && is_digit_byte(p[len(p) - 1 - digits]) {digits += 1}
+	if digits > 4 || has_digit(p[:len(p) - digits]) {
+		return false
+	}
+	// ^[A-Z0-9]{1,6}$ (all caps): with both a capital and a digit, at most
+	// 3 characters, whichever shape below it also matches (AB12 is CamelCase
+	// shaped but grouped capitals, not a word).
+	if len(p) <= 6 {
+		caps, has_upper := true, false
+		for i in 0 ..< len(p) {
+			if is_upper_byte(p[i]) {
+				has_upper = true
+			} else if !is_digit_byte(p[i]) {
+				caps = false
+				break
+			}
+		}
+		if caps {
+			return !(has_upper && digits > 0 && len(p) > 3)
+		}
 	}
 	// ^[a-z0-9]+$
 	lower := true
@@ -558,63 +569,94 @@ is_path_part :: proc(p: string) -> bool {
 		return true
 	}
 	// ^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$
-	if is_upper_byte(p[0]) {
-		pascal := true
-		i := 1
-		for i < len(p) && is_lower_digit_byte(p[i]) {i += 1}
-		for pascal && i < len(p) {
-			if !is_upper_byte(p[i]) {
-				pascal = false
-				break
-			}
-			i += 1
-			start := i
-			for i < len(p) && is_lower_digit_byte(p[i]) {i += 1}
-			if i == start {
-				pascal = false
-			}
-		}
-		if pascal {
-			return true
-		}
-	}
-	// ^[A-Z0-9]{1,6}$
-	if len(p) <= 6 {
-		for i in 0 ..< len(p) {
-			if !(is_upper_byte(p[i]) || is_digit_byte(p[i])) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-// A run with a slash whose every piece is a path word under 32 characters.
-@(private)
-is_path_run :: proc(run: string) -> bool {
-	if strings.index_byte(run, '/') < 0 {
+	if !is_upper_byte(p[0]) {
 		return false
 	}
-	rest := run
-	for piece in strings.split_iterator(&rest, "/") {
-		if len(piece) >= 32 || !is_path_word(piece) {
+	i := 1
+	for i < len(p) && is_lower_digit_byte(p[i]) {i += 1}
+	for i < len(p) {
+		if !is_upper_byte(p[i]) {
+			return false
+		}
+		i += 1
+		start := i
+		for i < len(p) && is_lower_digit_byte(p[i]) {i += 1}
+		if i == start {
 			return false
 		}
 	}
 	return true
 }
 
-// 6. [A-Za-z0-9+/=_-]{32,} with a digit in it, unless it reads as a path.
+// Split on '_' or '-', every part empty or a word part.
+@(private)
+is_words :: proc(text: string) -> bool {
+	start := 0
+	for i in 0 ..= len(text) {
+		if i < len(text) && text[i] != '_' && text[i] != '-' {
+			continue
+		}
+		if i > start && !is_word_part(text[start:i]) {
+			return false
+		}
+		start = i + 1
+	}
+	return true
+}
+
+// A name: no digit, no '/', made of words, where code names sit: followed by
+// '(' or ' (' (a call or a stack frame), or right after '.' or '::'.
+@(private)
+is_name_run :: proc(s: string, i: int, n: int) -> bool {
+	run := s[i:i + n]
+	if has_digit(run) || strings.index_byte(run, '/') >= 0 || !is_words(run) {
+		return false
+	}
+	end := i + n
+	call := (end < len(s) && s[end] == '(') || (end + 1 < len(s) && s[end] == ' ' && s[end + 1] == '(')
+	member := (i >= 1 && s[i - 1] == '.') || (i >= 2 && s[i - 2] == ':' && s[i - 1] == ':')
+	return call || member
+}
+
+// A path: a '/', every '/' piece empty or under 32 characters and made of
+// words, and evidence: it starts with '/', or a real extension follows it
+// ('.', 1 to 6 letters or digits, then the end or a byte outside the run
+// alphabet, so `.a1b2c3d4e5` and `.gd_<secret>` are not extensions).
+@(private)
+is_path_run :: proc(s: string, i: int, n: int) -> bool {
+	run := s[i:i + n]
+	if strings.index_byte(run, '/') < 0 {
+		return false
+	}
+	end := i + n
+	extension := false
+	if end < len(s) && s[end] == '.' {
+		m := 0
+		for end + 1 + m < len(s) && is_alnum_byte(s[end + 1 + m]) {m += 1}
+		after := end + 1 + m
+		extension = m >= 1 && m <= 6 && (after >= len(s) || !is_token_byte(s[after]))
+	}
+	if run[0] != '/' && !extension {
+		return false
+	}
+	rest := run
+	for piece in strings.split_iterator(&rest, "/") {
+		if len(piece) >= 32 || !is_words(piece) {
+			return false
+		}
+	}
+	return true
+}
+
+// 6. [A-Za-z0-9+/=_-]{32,} becomes [token] unless it is a name or a path.
 @(private)
 match_long_run :: proc(s: string, i: int) -> (int, string, bool, int) {
 	n := run_of(s, i, is_token_byte)
 	if n < 32 {
 		return 0, "", false, i + n
 	}
-	run := s[i:i + n]
-	if has_digit(run) && !is_path_run(run) {
+	if !is_name_run(s, i, n) && !is_path_run(s, i, n) {
 		return i + n, "[token]", true, 0
 	}
-	return i + n, run, true, 0
+	return i + n, s[i:i + n], true, 0
 }

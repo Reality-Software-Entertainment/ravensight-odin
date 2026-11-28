@@ -10,7 +10,7 @@ your main loop.
 * Docs: https://ravensight.io/docs/
 * Privacy: a random device id saved per install, no advertising identifier, a saved player opt-out (`set_tracking_enabled`), no tracking permission prompt needed. What your store label can say: https://ravensight.io/docs/#privacy-label
 * Odin: tested with `dev-2026-08` (the release CI pins)
-* Version 0.7.0. Shipping a build anyone can download? Read "Public builds" below.
+* Version 0.7.1. Shipping a build anyone can download? Read "Public builds" below.
 
 ## Verification status
 
@@ -37,6 +37,9 @@ What has been run, on macOS with Odin `dev-2026-08:8412dc37a`:
   answers, consent and the key) and 15 on campaign links (the id check, once
   per accepted session, a link set while a session is in flight, consent,
   opt out, no key and a playtest run). Not yet run against a live server.
+* Scrub contract version 7 and log severity (0.7.1): `odin test ravensight`
+  runs 193 tests, the shared scrub vectors at version 7 (59 cases) plus a
+  second scrub of each, and `.Error` lines captured as `error`.
 * The libcurl transport was run end to end against a local mock server:
   settings, session, batch and feedback requests, the playtest header from
   the command line, and the storage file.
@@ -207,7 +210,7 @@ Odin context value.
 
 | Hook | What it captures | Event |
 | --- | --- | --- |
-| `context.logger = rs.logger(previous)` | `.Error` and `.Fatal` lines, with the call site as the stack. Every line still goes to `previous` unchanged. | `rs_source: "log"`, `rs_severity` `warning` for `.Error` and `critical` for `.Fatal`, `rs_error_type` `log.Error` or `log.Fatal` |
+| `context.logger = rs.logger(previous)` | `.Error` and `.Fatal` lines, with the call site as the stack. Every line still goes to `previous` unchanged. | `rs_source: "log"`, `rs_severity` `error` for `.Error` and `critical` for `.Fatal`, `rs_error_type` `log.Error` or `log.Fatal` |
 | `context.assertion_failure_proc = rs.assertion_failure_handler(previous)` | A failed `assert`, a `panic`, anything that calls the assertion procedure. The record is scrubbed and written synchronously next to the storage file (`ravensight.json.crash.0` to `.4`, one per crash, never overwritten), then `previous` runs, so the game dies exactly as it would have. Each file is removed once the server accepts its event, or when it will never be sent: after 30 days, on an opt-out or on `reset_device_id`. | Sent on the next launch: `rs_source: "crash"`, `rs_severity: "critical"`, `rs_error_type` the runtime's prefix such as `runtime assertion` |
 
 To set the fields yourself, `rs.error_capture_values()` returns both, and
@@ -229,7 +232,11 @@ hooks installed and capture off, they only forward.
 event meter like any other event. The message is cut to 200 characters,
 the stack to 2,000, and both are scrubbed on the device before they are
 queued: emails become `[email]`; bearer tokens, JWTs, `gt_` keys and long
-runs with a digit become `[token]`; IP addresses become `[ip]`; your home
+runs of 32 or more letters, digits and `+ / = _ -` become `[token]`, with or
+without a digit, unless the run is a code name in a call or member place
+(`menu.on_pointer_click_handler`) or a path that starts with `/` or ends
+in a real file extension, every piece made of plain words under 32
+characters (scrub contract version 7); IP addresses become `[ip]`; your home
 folder (the whole name, spaces included) becomes `~`; a URL loses its query and fragment. Your manual
 `track_error` call is not scrubbed on the device (the server scrubs it) and
 is never blocked by the switch.

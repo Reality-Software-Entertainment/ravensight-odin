@@ -10,7 +10,7 @@
 //
 //   * context.logger: ravensight.logger(previous). Every line goes on to the
 //     previous logger exactly as before. .Error lines are captured as
-//     warnings and .Fatal lines as critical, with the source location as the
+//     errors and .Fatal lines as critical, with the source location as the
 //     stack (rs_source "log"). .Warning and lower go into the trail, an
 //     in-memory ring of the last 20 lines.
 //   * context.assertion_failure_proc: ravensight.assertion_failure_handler(previous).
@@ -102,7 +102,7 @@ fixed_get :: proc(f: ^Fixed_Text($N)) -> string {
 
 @(private)
 Raw_Capture :: struct {
-	severity:   string, // a constant: SEVERITY_WARNING or SEVERITY_CRITICAL
+	severity:   string, // a constant: SEVERITY_ERROR or SEVERITY_CRITICAL
 	source:     string, // a constant
 	error_type: string, // a constant
 	at_ms:      i64,
@@ -192,7 +192,7 @@ Forward_Logger :: struct {
 }
 
 // A logger that forwards every line to `previous` unchanged and captures
-// .Error (as a warning) and .Fatal (as critical). .Warning and lower go into
+// .Error (as an error) and .Fatal (as critical). .Warning and lower go into
 // the trail. Its lowest level is Info or the previous logger's, whichever
 // is lower; lines below the previous logger's own lowest level are not
 // forwarded. The small forwarding record comes from the heap allocator;
@@ -322,10 +322,10 @@ capture_record :: proc(level: runtime.Logger_Level, text: string, loc: runtime.S
 		raw = &capture_global.inbox[capture_global.inbox_len]
 		capture_global.inbox_len += 1
 	} else if level >= .Fatal {
-		// A full inbox: a critical line takes the newest warning's place,
-		// so warnings never push a critical one out.
+		// A full inbox: a critical line takes the newest non-critical one's
+		// place, so log errors never push a critical one out.
 		for i := CAPTURE_INBOX_SIZE - 1; i >= 0; i -= 1 {
-			if capture_global.inbox[i].severity == SEVERITY_WARNING {
+			if capture_global.inbox[i].severity != SEVERITY_CRITICAL {
 				raw = &capture_global.inbox[i]
 				break
 			}
@@ -335,7 +335,7 @@ capture_record :: proc(level: runtime.Logger_Level, text: string, loc: runtime.S
 		return
 	}
 	raw^ = {}
-	raw.severity = level >= .Fatal ? SEVERITY_CRITICAL : SEVERITY_WARNING
+	raw.severity = level >= .Fatal ? SEVERITY_CRITICAL : SEVERITY_ERROR
 	raw.source = ERROR_SOURCE_LOG
 	raw.error_type = level >= .Fatal ? "log.Fatal" : "log.Error"
 	raw.at_ms = at
@@ -794,13 +794,13 @@ capture_accept :: proc(cl: ^Client, p: Prepared_Capture) {
 		return
 	}
 	if len(cl.capture.held) >= MAX_BOOT_CAPTURES {
-		// A critical capture takes the oldest warning's place, so warnings
-		// never push a crash out. Otherwise a crash file stays on disk for
+		// A critical capture takes the oldest non-critical one's place, so
+		// log errors never push a crash out. Otherwise a crash file stays on disk for
 		// the next launch.
 		at := -1
 		if p.severity == SEVERITY_CRITICAL {
 			for h, i in cl.capture.held {
-				if h.severity == SEVERITY_WARNING {
+				if h.severity != SEVERITY_CRITICAL {
 					at = i
 					break
 				}
