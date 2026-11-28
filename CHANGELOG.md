@@ -18,6 +18,9 @@ Scrub contract version 7 and the shared log severity mapping.
   no doubled, leading or trailing `_` or `-`. A `(` followed by a combining
   mark is not a call. So digit-free secrets and secrets shaped like paths
   are no longer sent.
+- A URL loses `user:password@` up to the last `@` before its path, and a
+  home folder with an empty name (`C:\Users\/...`) becomes `~`, as on the
+  server.
 - A Windows home folder is scrubbed after any character, as on the server
   (`1C:\Users\ann\...` becomes `1~\...`).
 - `rs.logger`: an `.Error` line is sent with `rs_severity: "error"` (was

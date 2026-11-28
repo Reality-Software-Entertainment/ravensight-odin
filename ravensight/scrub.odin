@@ -189,16 +189,21 @@ match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
 	}
 	j += 3
 	head := s[i:j]
+	// user:password@ up to the LAST '@' before the path, as on the server.
 	k := j
+	last_at := -1
 	for k < len(s) {
 		c := s[k]
-		if is_space_byte(c) || c == '/' || c == '?' || c == '#' || c == '@' || c == '\'' || c == '"' || c == '<' || c == '>' {
+		if is_space_byte(c) || c == '/' || c == '?' || c == '#' || c == '\'' || c == '"' || c == '<' || c == '>' {
 			break
+		}
+		if c == '@' {
+			last_at = k
 		}
 		k += 1
 	}
-	if k < len(s) && s[k] == '@' {
-		j = k + 1 // drop user:password@
+	if last_at >= 0 {
+		j = last_at + 1 // drop user:password@
 	}
 	p := j
 	for p < len(s) {
@@ -360,11 +365,8 @@ match_home_windows :: proc(s: string, i: int) -> (int, string, bool, int) {
 		return 0, "", false, 0
 	}
 	j += 1
-	start := j
+	// The name may be empty (`C:\Users\/x`), as on the server.
 	for j < len(s) && is_path_name_byte(s[j]) {j += 1}
-	if j == start {
-		return 0, "", false, 0
-	}
 	return j, "~", true, 0
 }
 
@@ -383,11 +385,8 @@ match_home_unix :: proc(s: string, i: int) -> (int, string, bool, int) {
 	} else {
 		return 0, "", false, 0
 	}
-	start := j
+	// The name may be empty (`C:\Users\/x`), as on the server.
 	for j < len(s) && is_path_name_byte(s[j]) {j += 1}
-	if j == start {
-		return 0, "", false, 0
-	}
 	return j, "~", true, 0
 }
 
