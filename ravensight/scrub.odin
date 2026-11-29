@@ -62,8 +62,10 @@ scrub_error_text :: proc(text: string, allocator := context.temp_allocator) -> s
 	s = scrub_pass(s, match_ipv4)
 	s = scrub_pass(s, match_ipv6_full)
 	s = scrub_pass(s, match_ipv6_short)
-	s = scrub_pass(s, match_ipv6_mapped)
 	s = scrub_pass(s, match_long_run)
+	// After the long runs (contract version 8 revision 3), so it can never
+	// start inside a run and keep a secret's head.
+	s = scrub_pass(s, match_ipv6_mapped)
 	s = scrub_pass(s, match_url_userinfo)
 	s = scrub_pass(s, match_url_query_last)
 	return strings.clone(s, allocator)
@@ -273,23 +275,42 @@ match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
 	return end, strings.concatenate({head, s[j:path_end]}, context.temp_allocator), true, 0
 }
 
-// A byte of the word before `://` in the last URL passes (contract version
-// 8): an ASCII letter or digit, `_`, `+`, `.`, `-`, or any byte of a
-// character outside ASCII.
 @(private)
-is_scheme_word_byte :: proc(c: u8) -> bool {
-	return is_alnum_byte(c) || c == '_' || c == '+' || c == '.' || c == '-' || c >= 0x80
+is_continuation_byte :: proc(c: u8) -> bool {
+	return c & 0xC0 == 0x80
+}
+
+// Whether the character that starts at byte i is a word character of the
+// last URL passes (contract version 8): an ASCII letter or digit, `_`, `+`,
+// `.`, `-`, or a character outside ASCII that is not whitespace.
+@(private)
+is_scheme_word_at :: proc(s: string, i: int) -> bool {
+	c := s[i]
+	if c < 0x80 {
+		return is_alnum_byte(c) || c == '_' || c == '+' || c == '.' || c == '-'
+	}
+	return space_len(s, i) == 0
 }
 
 // The end of the (possibly empty) scheme word at `i` when `://` follows it,
-// or -1. A word starts only where the character before is not a word byte.
+// or -1. A word starts only on a character boundary where the character
+// before is not a word character.
 @(private)
 scheme_word_end :: proc(s: string, i: int) -> int {
-	if i > 0 && is_scheme_word_byte(s[i - 1]) {
+	if is_continuation_byte(s[i]) {
 		return -1
 	}
+	if i > 0 {
+		k := i - 1
+		for k > 0 && i - k < 4 && is_continuation_byte(s[k]) {
+			k -= 1
+		}
+		if is_scheme_word_at(s, k) {
+			return -1
+		}
+	}
 	j := i
-	for j < len(s) && is_scheme_word_byte(s[j]) {
+	for j < len(s) && (is_continuation_byte(s[j]) || is_scheme_word_at(s, j)) {
 		j += 1
 	}
 	if !strings.has_prefix(s[j:], "://") {
@@ -362,23 +383,25 @@ is_jwt_byte :: proc(c: u8) -> bool {
 	return is_alnum_byte(c) || c == '_' || c == '-'
 }
 
-// 2b. eyJ<segment>.<segment>.<segment?>
+// 2b. eyJ<segment>.<segment>.<segment?>, with version 7's exact output in
+// linear time (contract version 8): a failed start skips to the end of its
+// first segment, because every later start in that segment fails the same way.
 @(private)
 match_jwt :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !boundary_before(s, i) || !strings.has_prefix(s[i:], "eyJ") {
 		return 0, "", false, 0
 	}
 	j := i + 3
+	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
+	first_end := j
+	if j == i + 3 || j >= len(s) || s[j] != '.' {
+		return 0, "", false, first_end
+	}
+	j += 1
 	start := j
 	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
 	if j == start || j >= len(s) || s[j] != '.' {
-		return 0, "", false, 0
-	}
-	j += 1
-	start = j
-	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
-	if j == start || j >= len(s) || s[j] != '.' {
-		return 0, "", false, 0
+		return 0, "", false, first_end
 	}
 	j += 1
 	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
