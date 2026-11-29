@@ -10,7 +10,7 @@ your main loop.
 * Docs: https://ravensight.io/docs/
 * Privacy: a random device id saved per install, no advertising identifier, a saved player opt-out (`set_tracking_enabled`), no tracking permission prompt needed. What your store label can say: https://ravensight.io/docs/#privacy-label
 * Odin: tested with `dev-2026-08` (the release CI pins)
-* Version 0.7.1. Shipping a build anyone can download? Read "Public builds" below.
+* Version 0.8.0. Shipping a build anyone can download? Read "Public builds" below.
 
 ## Verification status
 
@@ -40,6 +40,12 @@ What has been run, on macOS with Odin `dev-2026-08:8412dc37a`:
 * Scrub contract version 7 and log severity (0.7.1): `odin test ravensight`
   runs 194 tests, the shared scrub vectors at version 7 (70 cases) plus a
   second scrub of each, and `.Error` lines captured as `error`.
+* Sampled positions (0.8.0): `odin test ravensight` runs 208 tests, 14 of
+  them on sampled positions through the fake transport (off by default, the
+  session and settings answers, a changed answer, 0 and 1 off, the 3,600 cap
+  and its reset, consent, no key, not active, backgrounded, no position, a
+  bad position warning once, a getter calling the client, stop and
+  shutdown, the exact event). Not yet run against a live server.
 * The libcurl transport was run end to end against a local mock server:
   settings, session, batch and feedback requests, the playtest header from
   the command line, and the storage file.
@@ -286,7 +292,7 @@ client and does nothing.
 | Call | What it does |
 | --- | --- |
 | `create(config) -> (^Client, Error)` | Creates a client. `Config{ingest_key = "..."}` is a complete configuration. Reads the saved device id and opt-out, and queues `game_started`. With an empty key it returns an inert client and `.None` (see "Public builds"). |
-| `tick(client, dt)` | Pumps the SDK. Optional `dt` in seconds feeds performance sampling. |
+| `tick(client, dt)` | Pumps the SDK. Optional `dt` in seconds feeds performance sampling. Also calls the position getter when sampling is on. |
 | `track(client, name, data)` | Queues an event. `data` is optional. Returns false when tracking is off, or when the data is over 8,192 bytes as JSON (dropped, `on_flush_failed("event_too_large")`). |
 | `flush(client, force)` | Sends queued events on the next tick instead of waiting for the timer. `force` also skips an active backoff wait. |
 | `track_purchase(client, amount, currency, item_type, item_id, cart, transaction_id, extra, name)` | Typed purchase event. See "Typed events". |
@@ -315,6 +321,9 @@ client and does nothing.
 | `track_ad(client, network, format, result, opts)`, `track_ad_revenue(client, network, format, placement, revenue_micros, currency)` | An ad lifecycle step, or a paid impression. Returns false and sends nothing when a field is malformed. See "Ads and attribution". |
 | `micros_from_decimal_string(text)`, `micros_from_revenue(value)` | Revenue in micros as a digit string, without multiplying a float. |
 | `set_attribution(client, Attribution{...})` | Where this install was acquired, sent once per install. |
+| `sample_positions(client, getter, user) -> bool`, `stop_sampling_positions(client)` | Samples where the player is when the studio turns it on. See "Sampled positions". |
+| `set_backgrounded(client, bool)` | Tells the client the game is in the background: no position samples meanwhile. |
+| `position_sample_interval(client)`, `is_sampling_positions(client)` | The interval the server gave (0 is off), and whether sampling is on. |
 | `shutdown(client, flush_timeout_ms)` | Queues the health summary (when opted in and sampled) and `game_exited`, one best-effort flush, then frees everything. |
 
 Results are delivered through optional callbacks in `Config.callbacks`
@@ -323,6 +332,53 @@ Results are delivered through optional callbacks in `Config.callbacks`
 thread from inside `tick()` or the call that caused them, so no locking is
 ever needed in your handlers. `on_log` gets a level and a message that
 starts with `Ravensight: `; without a handler, warnings go to stderr.
+
+## Sampled positions
+
+Level heatmaps can show where players spend their time. Sampling is off by
+default: the studio turns it on in the game's settings, and the client reads
+the interval (every 2, 5, 10, 30 or 60 seconds) from the server. Until then
+nothing is sampled and your getter is never called.
+
+Give the client a getter. `tick()` calls it on your thread once the interval
+has passed (client time, so it does not depend on `dt`). Return the player's
+position in your own units and the level's name, and true; return false in a
+menu or a cutscene.
+
+```odin
+player_position :: proc(user: rawptr) -> (rs.Position, bool) {
+	game := (^Game)(user)
+	if !game.in_level {
+		return {}, false
+	}
+	return rs.Position{x = game.player.x, y = game.player.y, level = game.level_name}, true
+}
+
+rs.sample_positions(client, player_position, &game)
+
+for !should_quit {
+	rs.tick(client, dt)
+	// ...
+}
+
+// When the window is minimised or the game is sent to the background:
+rs.set_backgrounded(client, true)
+```
+
+* Each sample is one `rs_position` event with `rs_kind: "position"`,
+  `rs_x`, `rs_y` and `level`, sent through `track()`, so consent, the
+  queue and batching apply.
+* Each sample is one event on the event meter. At every 5 seconds an hour of
+  play is 720 events. Turning the setting off stops the samples, and the
+  charge, for builds already shipped.
+* At most one sample per interval (a long frame does not catch up) and at
+  most 3,600 a session. Nothing is sampled without a key, before the
+  player's consent, while the client is not active, or while
+  `set_backgrounded(client, true)` holds.
+* A position without finite `x` and `y` and a level name sends nothing and
+  logs one warning for the run.
+* `stop_sampling_positions(client)` stops it; `shutdown()` never calls the
+  getter.
 
 ## Config
 

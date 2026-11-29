@@ -28,6 +28,16 @@ Config property keys reject constructor/prototype, including nested JSON propert
 Experiment keys and variant labels may use those words as string values, matching
 the server contract. Regression coverage distinguishes those cases. Publishing remains held.
 
+## 0.8.0: sampled positions (November 29, 2026)
+
+Branch `feat/r16-heat`, built to the Level heatmaps phase 3 contract (the
+JavaScript SDK 0.13.0 is the reference, except that an interval of 1 second is
+off, as the server never answers it). `ravensight/positions_test.odin` adds 14
+tests; `odin test ravensight`: 208 tests pass on macOS arm64, and the two
+examples build. Odin has no exceptions, so a getter cannot throw; a getter
+that has nothing returns false. Not run: Windows, Linux, a live server, a real
+game. Not tagged, pushed to GitHub or published.
+
 ## 0.7.1: scrub contract version 7 and log severity (November 28, 2026)
 
 Branch `feat/scrub-v7`. `ravensight/testdata/scrub-vectors.json` is version 7
