@@ -31,7 +31,7 @@ the server contract. Regression coverage distinguishes those cases. Publishing r
 ## 0.7.2: scrub contract version 8 (November 29, 2026)
 
 Branch `feat/r16-scrub8`. `ravensight/testdata/scrub-vectors.json` is version 8
-(128 cases, 50 timing cases). On the version 7 code at least 18 cases and 3 timing
+(132 cases, 51 timing cases). On the version 7 code at least 18 cases and 3 timing
 cases failed (URLs after `_` or a digit, nested userinfo, a query after a
 URL with no letter scheme, Unicode spaces, IPv6 forms ending in an IPv4
 address; `eyJ-`, `-eyJ` and `eyJf-` took 5 to 6 s); all pass now,

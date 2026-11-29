@@ -63,6 +63,7 @@ scrub_error_text :: proc(text: string, allocator := context.temp_allocator) -> s
 	s = scrub_pass(s, match_ipv6_full)
 	s = scrub_pass(s, match_ipv6_short)
 	s = scrub_pass(s, match_long_run)
+	s = scrub_pass(s, match_glued_email)
 	// After the long runs (contract version 8 revision 3), so it can never
 	// start inside a run and keep a secret's head.
 	s = scrub_pass(s, match_ipv6_mapped)
@@ -428,16 +429,15 @@ is_email_local_byte :: proc(c: u8) -> bool {
 	return is_alnum_byte(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
 }
 
-// 3. local@domain.tld, with the longest domain whose last label is 2+ letters.
+// [A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,} anchored at `i`, with the
+// longest domain whose last label is 2+ letters: the match end, or -1. Also
+// returns where the local part's run ends (a miss can skip to it).
 @(private)
-match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
-	if !is_email_local_byte(s[i]) {
-		return 0, "", false, 0
-	}
+email_at :: proc(s: string, i: int) -> (end: int, local_end: int) {
 	j := i
 	for j < len(s) && is_email_local_byte(s[j]) {j += 1}
-	if j >= len(s) || s[j] != '@' {
-		return 0, "", false, j
+	if j == i || j >= len(s) || s[j] != '@' {
+		return -1, j
 	}
 	d := j + 1
 	e := d
@@ -449,10 +449,50 @@ match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
 		n := k + 1
 		for n < e && is_alpha_byte(s[n]) {n += 1}
 		if n - (k + 1) >= 2 {
-			return n, "[email]", true, 0
+			return n, j
 		}
 	}
-	return 0, "", false, j // the same '@' and domain for every start in the run
+	return -1, j
+}
+
+// 3. local@domain.tld, version 7's rule exactly: an address starts only
+// where the character before is not a local part character (the server's
+// lookbehind reads the original text, so not right after a match either).
+@(private)
+match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !is_email_local_byte(s[i]) || (i > 0 && is_email_local_byte(s[i - 1])) {
+		return 0, "", false, 0
+	}
+	end, local_end := email_at(s, i)
+	if end < 0 {
+		return 0, "", false, local_end // the same '@' and domain for every start in the run
+	}
+	return end, "[email]", true, 0
+}
+
+// 5e. Glued emails (contract version 8), after the long runs: at the end of
+// every `[email]`, an address that starts right there becomes `[email]`
+// too, as many times in a row as one is found. It starts only at an
+// `[email]`, so it is linear.
+@(private)
+match_glued_email :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !strings.has_prefix(s[i:], "[email]") {
+		return 0, "", false, 0
+	}
+	end := i + len("[email]")
+	count := 0
+	for {
+		next, _ := email_at(s, end)
+		if next < 0 {
+			break
+		}
+		end = next
+		count += 1
+	}
+	if count == 0 {
+		return 0, "", false, end
+	}
+	return end, strings.repeat("[email]", count + 1, context.temp_allocator), true, 0
 }
 
 @(private)

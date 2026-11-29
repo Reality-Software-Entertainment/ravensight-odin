@@ -38,8 +38,8 @@ What has been run, on macOS with Odin `dev-2026-08:8412dc37a`:
   per accepted session, a link set while a session is in flight, consent,
   opt out, no key and a playtest run). Not yet run against a live server.
 * Scrub contract version 8 (0.7.2): `odin test ravensight` runs 196 tests,
-  the shared scrub vectors at version 8 (128 cases) plus a second scrub of
-  each, and the 50 shared timing cases of 100,000 characters, each inside
+  the shared scrub vectors at version 8 (132 cases) plus a second scrub of
+  each, and the 51 shared timing cases of 100,000 characters, each inside
   its 3 second limit.
 * The libcurl transport was run end to end against a local mock server:
   settings, session, batch and feedback requests, the playtest header from
