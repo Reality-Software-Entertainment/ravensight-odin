@@ -837,8 +837,11 @@ The stable report/session binding prevents retries from becoming new reports.
 A changed session or opted-out player refuses submission. There are no automatic
 retries, screen captures, disk queues or added player analytics events. Existing
 Player Report pricing applies. Signed storage uploads have their own HTTPS request,
-with no ingest/session/playtest credentials; multipart files are binary-length
-counted (including NUL bytes), redirects are not enabled, and response bodies
+with no ingest/session/playtest credentials. The upload goes only to Ravensight's
+own file host (or today's storage host until the switch), over https with no user
+info, port or fragment; any other address is refused before anything is sent, with
+`invalid_upload`. Multipart files are binary-length counted (including NUL bytes),
+redirects are never followed (a redirect answer is a failed upload), and response bodies
 are bounded to 64 KiB. Host callbacks should not destroy the SDK client while
 inside its network callback. On shutdown, pending reports are detached; destroy
 them afterwards and do not reuse them with another client.

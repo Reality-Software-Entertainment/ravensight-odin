@@ -232,6 +232,10 @@ Client :: struct {
 	multi:              CURLM,
 	protocol:           ^Transfer, // the single in-flight protocol request
 	side:               [dynamic]^Transfer,
+	// The upload host lists for screenshot reports; nil means the built-in
+	// ones. Only this package's tests set them.
+	report_upload_allowed_hosts:      []string,
+	report_upload_legacy_host_sha256: []string,
 	performance:        bool,
 	health_samples:     [dynamic]f64, // frames per second, at most MAX_HEALTH_SAMPLES
 	health_seen:        int,
@@ -1230,6 +1234,9 @@ start_request :: proc(client: ^Client, path: string, body: string, auth: Auth, e
 	curl_setopt_ptr(easy, CURLOPT_WRITEDATA, t)
 	curl_setopt_slist(easy, CURLOPT_HTTPHEADER, t.headers)
 	curl_setopt_long(easy, CURLOPT_NOSIGNAL, 1)
+	// Never follow a redirect (a 3xx is answered as itself). Already curl's
+	// default; stated so a screenshot upload can never be sent on elsewhere.
+	curl_setopt_long(easy, CURLOPT_FOLLOWLOCATION, 0)
 	curl_setopt_long(easy, CURLOPT_TIMEOUT_MS, c.long(client.request_timeout_ms))
 	curl_setopt_long(easy, CURLOPT_CONNECTTIMEOUT_MS, c.long(min(client.request_timeout_ms, 10_000)))
 	ua := strings.clone_to_cstring(fmt.tprintf("ravensight-odin/%s", VERSION), context.temp_allocator)
