@@ -43,38 +43,67 @@ create_report :: proc(input: Report_Input) -> (^Player_Report, string) {
  category:=input.category; if category=="" {category="other"}
  found:=false;for item in FEEDBACK_CATEGORIES {if item==category {found=true}}
  if !found {return nil,"invalid_category"}
- hash:sha2.Context_256;sha2.init_256(&hash);sha2.update(&hash,input.png);digest:[32]u8;sha2.final(&hash,digest[:])
- hex:=strings.builder_make(context.temp_allocator);for b in digest {fmt.sbprintf(&hex,"%02x",b)}
+ hex:=report_sha256_hex(input.png)
  b:=strings.builder_make(context.temp_allocator)
  strings.write_string(&b,`{"clientId":`);write_json_string(&b,input.client_id)
  strings.write_string(&b,`,"message":`);write_json_string(&b,input.message)
  strings.write_string(&b,`,"category":`);write_json_string(&b,category)
- fmt.sbprintf(&b,`,"source":"player","image":true,"capturedAt":%d,"bytes":%d,"sha256":`,captured,len(input.png));write_json_string(&b,strings.to_string(hex));strings.write_byte(&b,'}')
+ fmt.sbprintf(&b,`,"source":"player","image":true,"capturedAt":%d,"bytes":%d,"sha256":`,captured,len(input.png));write_json_string(&b,hex);strings.write_byte(&b,'}')
  report:=new(Player_Report);report.payload=strings.clone(strings.to_string(b));report.png=strings.clone(string(input.png));return report,""
 }
 destroy_report :: proc(report: ^Player_Report) -> bool {
  if report==nil || report.pending {return false}
  delete(report.payload);delete(report.png);delete(report.id);delete(report.token);delete(report.device);delete(report.upload_host);free(report);return true
 }
-// The host of an upload address the API returned, or false when the address
-// is not one a screenshot may go to. No storage host is built in: the address
-// must be https, name a plain host (dotted, not localhost or an address
-// literal) with no user info or port, and carry at most a plain path.
-report_upload_host :: proc(url: string) -> (string, bool) {
- if len(url)>2048 || !strings.has_prefix(url,"https://") {return "",false}
+// The upload host check, version 1 (the platform's files domain plan; the
+// shared cases are testdata/upload-host-vectors.json). A screenshot goes only
+// to Ravensight's own file host, or to a storage host the API signs for today.
+REPORT_UPLOAD_ALLOWED_HOSTS := [1]string{"files.ravensight.io"}
+// The storage hosts the API signs for today, kept until our own files host is
+// switched on; see the platform's files domain plan. Listed as the lower-case
+// hex SHA-256 of each host name, never by name.
+REPORT_UPLOAD_LEGACY_HOST_SHA256 := [3]string{
+ "122a74a5f5c4b2117d5164b9ee95b65acdcf84a07cd7f61f9c7866e77dce5d3b",
+ "06c38eaa529f42579c9f1c736ab9dedcb576ed537a927fc107ba49db7ba6e5b6",
+ "d6659f726f4a58691c4004f477056bc8ea49bbc3a2e5215b7fea69cb0224a649",
+}
+REPORT_UPLOAD_MAX_URL :: 8192
+// Lower-case hex SHA-256 of bytes, in the temp allocator: the same hash the
+// report's PNG digest uses.
+report_sha256_hex :: proc(data: []u8) -> string {
+ hash:sha2.Context_256;sha2.init_256(&hash);sha2.update(&hash,data);digest:[32]u8;sha2.final(&hash,digest[:])
+ hex:=strings.builder_make(context.temp_allocator);for b in digest {fmt.sbprintf(&hex,"%02x",b)}
+ return strings.to_string(hex)
+}
+// The lower-cased host (temp allocator) of an upload address the API returned,
+// or false when a screenshot may not go there. Pure: no network. nil lists
+// mean the built-in ones.
+report_upload_host :: proc(url: string, allowed_hosts: []string = nil, legacy_host_sha256: []string = nil) -> (string, bool) {
+ allowed:=allowed_hosts;if allowed==nil {allowed=REPORT_UPLOAD_ALLOWED_HOSTS[:]}
+ legacy:=legacy_host_sha256;if legacy==nil {legacy=REPORT_UPLOAD_LEGACY_HOST_SHA256[:]}
+ // 1. 1 to 8192 characters; 2. printable ASCII only (0x21 to 0x7E);
+ // 3. no @, backslash or #; 4. exactly "https://" in lower case.
+ if len(url)<1 || len(url)>REPORT_UPLOAD_MAX_URL {return "",false}
+ for i in 0..<len(url) {
+  c:=url[i]
+  if c<0x21 || c>0x7e || c=='@' || c=='\\' || c=='#' {return "",false}
+ }
+ if !strings.has_prefix(url,"https://") {return "",false}
+ // 5. the host runs to the first / or the end; 6. not empty, only A-Z a-z 0-9 . -
  rest:=url[8:]
  end:=strings.index_byte(rest,'/');if end<0 {end=len(rest)}
- host,path:=rest[:end],rest[end:]
- if len(host)==0 || len(host)>253 || !strings.contains(host,".") || strings.contains(host,"..") {return "",false}
- if host[0]=='.' || host[0]=='-' || host[len(host)-1]=='.' || host[len(host)-1]=='-' {return "",false}
- literal:=true
- for c in host {
+ raw:=rest[:end]
+ if len(raw)==0 {return "",false}
+ for i in 0..<len(raw) {
+  c:=raw[i]
   if !(c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='-'||c=='.') {return "",false}
-  if !(c>='0'&&c<='9'||c=='.') {literal=false}
  }
- if literal || strings.has_suffix(strings.to_lower(host,context.temp_allocator),".localhost") {return "",false}
- for c in path {if !(c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='-'||c=='.'||c=='_'||c=='~'||c=='/'||c=='%') {return "",false}}
- return host,true
+ // 7. lower case; 8. an exact allowed host, or a listed digest of the host's bytes.
+ host:=strings.to_lower(raw,context.temp_allocator)
+ for a in allowed {if host==a {return host,true}}
+ digest:=report_sha256_hex(transmute([]u8)host)
+ for d in legacy {if digest==d {return host,true}}
+ return "",false
 }
 report_active :: proc(cl:^Client,r:^Player_Report)->bool {
  return cl!=nil && core_is_active(&cl.core) && len(cl.core.session_token)>0 && (r.client==nil || r.client==cl && r.token==cl.core.session_token && r.device==cl.device_id)
@@ -107,8 +136,11 @@ report_response :: proc(cl:^Client,t:^Transfer,status:int) {
  if t.report_stage==.Grant {
   url:=report_string(obj,"url")
   // Dedicated HTTPS storage grants only; never send session/ingest/playtest credentials.
-  // A later grant for this report (a retry) must name the host the first one did.
-  host,host_ok:=report_upload_host(url)
+  // Checked before anything is sent. A later grant for this report (a retry)
+  // must name the host the first one did. The upload never follows a redirect
+  // (curl's default, set explicitly in start_request), and any answer outside
+  // 2xx is report_request_failed.
+  host,host_ok:=report_upload_host(url,cl.report_upload_allowed_hosts,cl.report_upload_legacy_host_sha256)
   if !host_ok || r.upload_host!="" && !strings.equal_fold(r.upload_host,host) {report_done(r,"","invalid_upload");return}
   if r.upload_host=="" {r.upload_host=strings.clone(host)}
   value,has:=obj["fields"];fields,object:=value.(json.Object)

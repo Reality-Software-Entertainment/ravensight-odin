@@ -3,6 +3,10 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
+## Unreleased
+
+- Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with `invalid_upload`. Uploads never follow a redirect: a redirect answer is `report_request_failed`. This replaces the earlier check, which took any https host. No API change for games.
+
 ## [0.7.1] - 2026-11-28
 
 Scrub contract version 7 and the shared log severity mapping.
