@@ -31,12 +31,13 @@ the server contract. Regression coverage distinguishes those cases. Publishing r
 ## 0.7.2: scrub contract version 8 (November 29, 2026)
 
 Branch `feat/r16-scrub8`. `ravensight/testdata/scrub-vectors.json` is version 8
-(95 cases, 35 timing cases). Before the fix 6 cases failed (URL after `_` and
-after a digit; four IPv6 short forms ending in an IPv4 address); all pass
-now, a second scrub of each changes nothing, and every timing case scrubs
-100,000 characters inside 3 seconds. `odin test ravensight`: 195 tests pass
-on macOS arm64. Not run: Windows, Linux, a live server, a real game. Not
-tagged, pushed to GitHub or published.
+(106 cases, 40 timing cases). On the version 7 code 16 cases failed (URLs
+after `_` or a digit, nested userinfo, a query after a URL with no letter
+scheme, Unicode spaces, IPv6 forms ending in an IPv4 address); all pass now,
+a second scrub of each changes nothing, and every timing case scrubs 100,000
+characters inside 3 seconds. `odin test ravensight`: 195 tests pass on macOS
+arm64. Not run: Windows, Linux, a live server, a real game. Not tagged,
+pushed to GitHub or published.
 
 ## 0.7.1: scrub contract version 7 and log severity (November 28, 2026)
 

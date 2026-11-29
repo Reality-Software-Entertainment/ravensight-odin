@@ -92,7 +92,7 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	cases, _ := root["cases"].(json.Array)
 	version, _ := root["version"].(json.Float)
 	testing.expect_value(t, version, 8)
-	testing.expect(t, len(cases) >= 95)
+	testing.expect(t, len(cases) >= 106)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -126,7 +126,7 @@ test_scrub_shared_timing_cases :: proc(t: ^testing.T) {
 	cases, _ := timing["cases"].(json.Array)
 	length, _ := timing["length"].(json.Float)
 	max_ms, _ := timing["max_ms"].(json.Float)
-	testing.expect(t, len(cases) >= 35)
+	testing.expect(t, len(cases) >= 40)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
