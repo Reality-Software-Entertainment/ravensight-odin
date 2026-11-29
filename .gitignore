@@ -3,3 +3,6 @@
 *.exe
 *.pdb
 .DS_Store
+
+# odin test output
+ravensight/ravensight

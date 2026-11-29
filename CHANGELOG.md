@@ -3,6 +3,32 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
+## [0.7.1] - 2026-11-28
+
+Scrub contract version 7 and the shared log severity mapping.
+
+### Fixed
+
+- Scrubbing: a run of 32 or more of `A-Z a-z 0-9 + / = _ -` is `[token]`
+  with or without a digit, unless it is a code name in a call or member
+  place (followed by `(` or ` (`, or right after `.` or `::`) or a path. A
+  path needs a leading `/` or a real extension after it (a dot, 1 to 6
+  letters or digits, then the end or a character outside the run alphabet), and every piece
+  made of plain words under 32 characters whose digits sit at the end, with
+  no doubled, leading or trailing `_` or `-`. A `(` followed by a combining
+  mark is not a call. So digit-free secrets and secrets shaped like paths
+  are no longer sent.
+- A URL loses `user:password@` up to the last `@` before its path, and a
+  home folder with an empty name (`C:\Users\/...`) becomes `~`, as on the
+  server.
+- A Windows home folder is scrubbed after any character, as on the server
+  (`1C:\Users\ann\...` becomes `1~\...`).
+- `rs.logger`: an `.Error` line is sent with `rs_severity: "error"` (was
+  `"warning"`), matching the Godot SDK. A full inbox or boot buffer still
+  lets a critical capture replace a non-critical one.
+- `ravensight/testdata/scrub-vectors.json` is version 7, and the test now
+  checks that a second scrub changes nothing.
+
 ## [0.7.0] - 2026-11-21
 
 Needs a Ravensight server that offers identify (the session answer carries

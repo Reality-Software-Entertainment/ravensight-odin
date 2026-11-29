@@ -58,13 +58,27 @@ test_scrub_ip_addresses :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_scrub_long_runs_need_a_digit :: proc(t: ^testing.T) {
+test_scrub_long_runs_are_names_paths_or_tokens :: proc(t: ^testing.T) {
 	expect_scrub(t, "id 0123456789abcdef0123456789abcdef!", "id [token]!")
 	expect_scrub(t, "b64 QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo1234+== end", "b64 [token] end")
-	// No digit: a long snake_case procedure name survives.
-	expect_scrub(t, "at on_pointer_click_handler_for_the_main_menu_screen", "at on_pointer_click_handler_for_the_main_menu_screen")
+	// No digit: a long snake_case procedure name survives in a call or
+	// member place (contract version 7), and is a token anywhere else.
+	expect_scrub(t, "at on_pointer_click_handler_for_the_main_menu_screen()", "at on_pointer_click_handler_for_the_main_menu_screen()")
+	expect_scrub(t, "at menu.on_pointer_click_handler_for_the_main_menu_screen", "at menu.on_pointer_click_handler_for_the_main_menu_screen")
+	expect_scrub(t, "at on_pointer_click_handler_for_the_main_menu_screen", "at [token]")
 	// 31 characters with digits is under the length.
 	expect_scrub(t, "abcdefghijklmnopqrstuvwxyz12345", "abcdefghijklmnopqrstuvwxyz12345")
+	// Contract version 7: no digit is not enough. A name part of 32 or more
+	// characters, or random mixed case, is a token.
+	expect_scrub(t, "OnPointerClickHandlerImplementationForTheMenu failed", "[token] failed")
+	expect_scrub(t, "key wJalrXUtnFEMIKMDENGbPxRfiCYEXAMPLEKEY leaked", "key [token] leaked")
+	expect_scrub(t, "at _on_inventory_slot_gui_input_received_now (slot.odin:3)", "at _on_inventory_slot_gui_input_received_now (slot.odin:3)")
+	// A slashed run needs a leading '/' or a real extension to stay a path.
+	expect_scrub(t, "cfg ab12cd/ef34gh/ij56kl/mn78op/qr90st/uv12wx", "cfg [token]")
+	expect_scrub(t, "at src/levels/world/chapter/boss_fight/arena_spawner.odin(3:1)", "at src/levels/world/chapter/boss_fight/arena_spawner.odin(3:1)")
+	expect_scrub(t, "at src/levels/world/chapter/boss_fight/arena_spawner.odinsource now", "at [token].odinsource now")
+	expect_scrub(t, "at /Game/UE5/X86/Arena_Night_Variant_Two/AB12", "at [token]")
+	expect_scrub(t, "at /Game/Maps/Level2/Sublevels/Arena_Night_Variant_Two", "at /Game/Maps/Level2/Sublevels/Arena_Night_Variant_Two")
 }
 
 // The shared cases every SDK and the server must produce exactly.
@@ -76,7 +90,9 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, json.Error.None)
 	root, _ := parsed.(json.Object)
 	cases, _ := root["cases"].(json.Array)
-	testing.expect(t, len(cases) >= 18)
+	version, _ := root["version"].(json.Float)
+	testing.expect_value(t, version, 7)
+	testing.expect(t, len(cases) >= 70)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -84,6 +100,9 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 		want, _ := obj["out"].(json.String)
 		got := scrub_error_text(string(input))
 		testing.expectf(t, got == string(want), "%s: got %q want %q", name, got, want)
+		// Idempotent: text the SDK scrubbed scrubs the same on the server.
+		again := scrub_error_text(got)
+		testing.expectf(t, again == got, "%s: not idempotent, %q then %q", name, got, again)
 	}
 }
 

@@ -127,13 +127,16 @@ test_capture_logger_forwards_and_captures_errors :: proc(t: ^testing.T) {
 	if len(errs) == 2 {
 		e := errs[0]
 		testing.expect_value(t, str_of(e, "rs_kind"), "error")
-		testing.expect_value(t, str_of(e, "rs_severity"), "warning")
+		// Contract version 7 (Godot's mapping): .Error is an error.
+		testing.expect_value(t, str_of(e, "rs_severity"), "error")
 		testing.expect_value(t, str_of(e, "rs_source"), "log")
 		testing.expect_value(t, str_of(e, "rs_error_type"), "log.Error")
 		testing.expect_value(t, str_of(e, "rs_message"), "save failed for slot 3 at ~/saves/slot3.dat")
 		stack := str_of(e, "rs_stack")
 		testing.expect(t, strings.has_prefix(stack, "at test_capture_logger_forwards_and_captures_errors ("))
-		testing.expect(t, strings.contains(stack, "errors_test.odin:"))
+		// The checkout path is scrubbed like any other (a piece of 32 or more
+		// characters makes it [token]), so assert only the extension and line.
+		testing.expect(t, strings.contains(stack, ".odin:"))
 		_, has_trail := e["rs_trail"]
 		testing.expect(t, !has_trail) // the trail switch is off by default
 		testing.expect_value(t, str_of(errs[1], "rs_severity"), "critical")
@@ -540,10 +543,11 @@ test_install_error_capture_chains_and_installs_once :: proc(t: ^testing.T) {
 
 @(test)
 test_trail_lines_are_scrubbed_cut_and_bounded :: proc(t: ^testing.T) {
-	long := strings.repeat("y", 300, context.temp_allocator)
+	// Words, not one run: a run of 32 or more letters is a token.
+	long := strings.repeat("y ", 150, context.temp_allocator)
 	line := trail_line(42, .Warning, long)
 	testing.expect_value(t, strings.rune_count(line), MAX_TRAIL_LINE_CHARS)
-	testing.expect(t, strings.has_prefix(line, "+42 warning yyy"))
+	testing.expect(t, strings.has_prefix(line, "+42 warning y y y"))
 	testing.expect_value(t, trail_line(-5, .Info, "two\nlines"), "+0 info two lines")
 
 	lines := make([dynamic]string, context.temp_allocator)
@@ -554,7 +558,7 @@ test_trail_lines_are_scrubbed_cut_and_bounded :: proc(t: ^testing.T) {
 	testing.expect(t, strings.rune_count(joined) <= MAX_TRAIL_CHARS)
 	testing.expect(t, strings.has_suffix(joined, trail_line(24, .Info, long)))
 
-	p := prepare_capture(SEVERITY_WARNING, ERROR_SOURCE_LOG, strings.repeat("T", 150, context.temp_allocator), strings.repeat("m", 300, context.temp_allocator), "a.odin", "f", 1, 2)
+	p := prepare_capture(SEVERITY_WARNING, ERROR_SOURCE_LOG, strings.repeat("T", 150, context.temp_allocator), strings.repeat("m ", 150, context.temp_allocator), "a.odin", "f", 1, 2)
 	testing.expect_value(t, strings.rune_count(p.message), MAX_ERROR_MESSAGE_CHARS)
 	testing.expect_value(t, strings.rune_count(p.error_type), MAX_ERROR_TYPE_CHARS)
 	testing.expect_value(t, p.stack, "at f (a.odin:1:2)")
@@ -651,7 +655,7 @@ test_capture_trail_off_lines_are_not_copied :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_capture_warnings_never_push_out_a_critical :: proc(t: ^testing.T) {
+test_capture_log_errors_never_push_out_a_critical :: proc(t: ^testing.T) {
 	sync.mutex_lock(&capture_test_mutex)
 	defer sync.mutex_unlock(&capture_test_mutex)
 	f: Fake
@@ -662,7 +666,7 @@ test_capture_warnings_never_push_out_a_critical :: proc(t: ^testing.T) {
 	cl := capture_client(t, &f, Config{max_queue_size = 1000, flush_interval_ms = -1})
 	context.logger = logger(sink_logger(&sink))
 	defer destroy_logger(context.logger)
-	// Before the answer: many trail lines and warnings, then one critical line.
+	// Before the answer: many trail lines and log errors, then one critical line.
 	for i in 0 ..< 200 {
 		clog.infof("frame %d", i)
 		clog.errorf("noise %d", i)
@@ -679,6 +683,46 @@ test_capture_warnings_never_push_out_a_critical :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, found)
+	capture_close(cl)
+}
+
+@(test)
+test_capture_earliest_log_errors_survive_a_later_error_flood :: proc(t: ^testing.T) {
+	sync.mutex_lock(&capture_test_mutex)
+	defer sync.mutex_unlock(&capture_test_mutex)
+	f: Fake
+	fake_init(&f)
+	defer fake_destroy(&f)
+	sink: Log_Sink
+	defer sink_destroy(&sink)
+	cl := capture_client(t, &f, Config{max_queue_size = 1000, flush_interval_ms = -1})
+	context.logger = logger(sink_logger(&sink))
+	defer destroy_logger(context.logger)
+	// Before the answer: the first errors, then a flood of later ones. A full
+	// inbox or boot buffer only lets a critical capture replace another, so
+	// the earliest errors are the ones kept.
+	early := [?]string{"alpha failed", "bravo failed", "charlie failed", "delta failed", "echo failed"}
+	for m in early {
+		clog.error(m)
+	}
+	for i in 0 ..< 200 {
+		clog.errorf("late flood %d", i)
+	}
+	tick(cl)
+	testing.expect_value(t, len(cl.capture.held), MAX_BOOT_CAPTURES)
+	capture_boot(t, &f, cl)
+	seen := 0
+	for e in queued_errors(cl) {
+		msg := str_of(e, "rs_message")
+		testing.expectf(t, !strings.has_prefix(msg, "late flood"), "a later error pushed out an earlier one: %q", msg)
+		testing.expect_value(t, str_of(e, "rs_severity"), "error")
+		for m in early {
+			if msg == m {
+				seen += 1
+			}
+		}
+	}
+	testing.expect_value(t, seen, min(len(early), MAX_BOOT_CAPTURES))
 	capture_close(cl)
 }
 
