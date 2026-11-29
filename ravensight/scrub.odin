@@ -63,6 +63,12 @@ scrub_error_text :: proc(text: string, allocator := context.temp_allocator) -> s
 	s = scrub_pass(s, match_ipv6_full)
 	s = scrub_pass(s, match_ipv6_short)
 	s = scrub_pass(s, match_long_run)
+	s = scrub_pass(s, match_glued_email)
+	// After the long runs (contract version 8 revision 3), so it can never
+	// start inside a run and keep a secret's head.
+	s = scrub_pass(s, match_ipv6_mapped)
+	s = scrub_pass(s, match_url_userinfo)
+	s = scrub_pass(s, match_url_query_last)
 	return strings.clone(s, allocator)
 }
 
@@ -128,11 +134,6 @@ is_hex_byte :: proc(c: u8) -> bool {
 	return is_digit_byte(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
-@(private)
-is_space_byte :: proc(c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
-}
-
 // A word boundary before s[i], given that s[i] is a word character.
 @(private)
 boundary_before :: proc(s: string, i: int) -> bool {
@@ -174,27 +175,54 @@ has_digit :: proc(s: string) -> bool {
 	return false
 }
 
-// 1. scheme://[userinfo@]host/path[?query][#fragment] keeps scheme, host and path.
+// The length of the whitespace character at s[i], 0 when there is none:
+// JavaScript's `\s`, which the server uses (contract version 8): U+0009 to
+// U+000D, U+0020, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F,
+// U+205F, U+3000 and U+FEFF, decoded from UTF-8.
 @(private)
-match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
-	if !is_alpha_byte(s[i]) || !boundary_before(s, i) {
-		return 0, "", false, 0
+space_len :: proc(s: string, i: int) -> int {
+	c := s[i]
+	if c == ' ' || (c >= 0x09 && c <= 0x0D) {
+		return 1
 	}
-	j := i + 1
-	for j < len(s) && (is_alnum_byte(s[j]) || s[j] == '+' || s[j] == '.' || s[j] == '-') {
-		j += 1
+	if c < 0x80 {
+		return 0
 	}
-	if !strings.has_prefix(s[j:], "://") {
-		return 0, "", false, j // every start inside this run stops at the same place
+	rest := s[i:]
+	if strings.has_prefix(rest, "\u00A0") || strings.has_prefix(rest, "\u1680") ||
+	   strings.has_prefix(rest, "\u2028") || strings.has_prefix(rest, "\u2029") ||
+	   strings.has_prefix(rest, "\u202F") || strings.has_prefix(rest, "\u205F") ||
+	   strings.has_prefix(rest, "\u3000") || strings.has_prefix(rest, "\uFEFF") {
+		return c == 0xC2 ? 2 : 3
 	}
-	j += 3
-	head := s[i:j]
-	// user:password@ up to the LAST '@' before the path, as on the server.
+	// U+2000 to U+200A: E2 80 80 to E2 80 8A.
+	if len(rest) >= 3 && c == 0xE2 && rest[1] == 0x80 && rest[2] >= 0x80 && rest[2] <= 0x8A {
+		return 3
+	}
+	return 0
+}
+
+// A URL stop character: whitespace, a quote, `<` or `>`.
+@(private)
+is_url_stop :: proc(s: string, i: int) -> bool {
+	c := s[i]
+	return c == '\'' || c == '"' || c == '<' || c == '>' || space_len(s, i) > 0
+}
+
+// A byte of the version 7 scheme alphabet: [a-z0-9+.-], either case.
+@(private)
+is_v7_scheme_byte :: proc(c: u8) -> bool {
+	return is_alnum_byte(c) || c == '+' || c == '.' || c == '-'
+}
+
+// From `j`, the end of `[^\s/?#'"<>]*` and the last `@` in it (-1 if none).
+@(private)
+scan_userinfo :: proc(s: string, j: int) -> (end: int, last_at: int) {
 	k := j
-	last_at := -1
+	last_at = -1
 	for k < len(s) {
 		c := s[k]
-		if is_space_byte(c) || c == '/' || c == '?' || c == '#' || c == '\'' || c == '"' || c == '<' || c == '>' {
+		if c == '/' || c == '?' || c == '#' || is_url_stop(s, k) {
 			break
 		}
 		if c == '@' {
@@ -202,29 +230,123 @@ match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
 		}
 		k += 1
 	}
-	if last_at >= 0 {
-		j = last_at + 1 // drop user:password@
-	}
+	return k, last_at
+}
+
+// From `j`, the host and path `[^\s?#'"<>]*`, then the end of an optional
+// query or fragment `[?#][^\s'"<>]*` (a `(` does not end it).
+@(private)
+scan_host_and_query :: proc(s: string, j: int) -> (path_end: int, end: int) {
 	p := j
-	for p < len(s) {
-		c := s[p]
-		if is_space_byte(c) || c == '?' || c == '#' || c == '\'' || c == '"' || c == '<' || c == '>' {
-			break
-		}
+	for p < len(s) && s[p] != '?' && s[p] != '#' && !is_url_stop(s, p) {
 		p += 1
 	}
-	path := s[j:p]
 	q := p
 	if q < len(s) && (s[q] == '?' || s[q] == '#') {
-		for q < len(s) {
-			c := s[q]
-			if is_space_byte(c) || c == '\'' || c == '"' || c == '<' || c == '>' {
-				break
-			}
+		for q < len(s) && !is_url_stop(s, q) {
 			q += 1
 		}
 	}
-	return q, strings.concatenate({head, path}, context.temp_allocator), true, 0
+	return p, q
+}
+
+// 1. scheme://[userinfo@]host/path[?query][#fragment] keeps scheme, host and
+// path. Version 7's rule, unchanged: the scheme starts with a letter where
+// the character before is not one of [a-z0-9+.-].
+@(private)
+match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !is_v7_scheme_byte(s[i]) || (i > 0 && is_v7_scheme_byte(s[i - 1])) {
+		return 0, "", false, 0
+	}
+	j := i
+	for j < len(s) && is_v7_scheme_byte(s[j]) {
+		j += 1
+	}
+	if !is_alpha_byte(s[i]) || !strings.has_prefix(s[j:], "://") {
+		return 0, "", false, j // every start inside this run stops at the same place
+	}
+	j += 3
+	head := s[i:j]
+	// user:password@ up to the LAST '@' before the path, as on the server.
+	_, last_at := scan_userinfo(s, j)
+	if last_at >= 0 {
+		j = last_at + 1
+	}
+	path_end, end := scan_host_and_query(s, j)
+	return end, strings.concatenate({head, s[j:path_end]}, context.temp_allocator), true, 0
+}
+
+@(private)
+is_continuation_byte :: proc(c: u8) -> bool {
+	return c & 0xC0 == 0x80
+}
+
+// Whether the character that starts at byte i is a word character of the
+// last URL passes (contract version 8): an ASCII letter or digit, `_`, `+`,
+// `.`, `-`, or a character outside ASCII that is not whitespace.
+@(private)
+is_scheme_word_at :: proc(s: string, i: int) -> bool {
+	c := s[i]
+	if c < 0x80 {
+		return is_alnum_byte(c) || c == '_' || c == '+' || c == '.' || c == '-'
+	}
+	return space_len(s, i) == 0
+}
+
+// The end of the (possibly empty) scheme word at `i` when `://` follows it,
+// or -1. A word starts only on a character boundary where the character
+// before is not a word character.
+@(private)
+scheme_word_end :: proc(s: string, i: int) -> int {
+	if is_continuation_byte(s[i]) {
+		return -1
+	}
+	if i > 0 {
+		k := i - 1
+		for k > 0 && i - k < 4 && is_continuation_byte(s[k]) {
+			k -= 1
+		}
+		if is_scheme_word_at(s, k) {
+			return -1
+		}
+	}
+	j := i
+	for j < len(s) && (is_continuation_byte(s[j]) || is_scheme_word_at(s, j)) {
+		j += 1
+	}
+	if !strings.has_prefix(s[j:], "://") {
+		return -1
+	}
+	return j + 3
+}
+
+// 13. Last pass A (contract version 8): every `word://` loses a userinfo
+// `...@` right after it, without consuming the path, so a URL nested in
+// another URL's path loses its password too.
+@(private)
+match_url_userinfo :: proc(s: string, i: int) -> (int, string, bool, int) {
+	j := scheme_word_end(s, i)
+	if j < 0 {
+		return 0, "", false, 0
+	}
+	_, last_at := scan_userinfo(s, j)
+	if last_at < 0 {
+		return 0, "", false, 0
+	}
+	return last_at + 1, s[i:j], true, 0
+}
+
+// 14. Last pass B (contract version 8): `word://host/path` loses its query
+// and fragment, wherever the word starts (`1.https://`, `éhttps://`,
+// `[token]://`, `(://`).
+@(private)
+match_url_query_last :: proc(s: string, i: int) -> (int, string, bool, int) {
+	j := scheme_word_end(s, i)
+	if j < 0 {
+		return 0, "", false, 0
+	}
+	path_end, end := scan_host_and_query(s, j)
+	return end, strings.concatenate({s[i:path_end]}, context.temp_allocator), true, 0
 }
 
 // 2a. Bearer <token>
@@ -234,11 +356,11 @@ match_bearer :: proc(s: string, i: int) -> (int, string, bool, int) {
 		return 0, "", false, 0
 	}
 	j := i + 6
-	if j >= len(s) || !is_space_byte(s[j]) {
+	if j >= len(s) || space_len(s, j) == 0 {
 		return 0, "", false, 0
 	}
-	for j < len(s) && is_space_byte(s[j]) {
-		j += 1
+	for j < len(s) && space_len(s, j) > 0 {
+		j += space_len(s, j)
 	}
 	start := j
 	for j < len(s) {
@@ -262,23 +384,25 @@ is_jwt_byte :: proc(c: u8) -> bool {
 	return is_alnum_byte(c) || c == '_' || c == '-'
 }
 
-// 2b. eyJ<segment>.<segment>.<segment?>
+// 2b. eyJ<segment>.<segment>.<segment?>, with version 7's exact output in
+// linear time (contract version 8): a failed start skips to the end of its
+// first segment, because every later start in that segment fails the same way.
 @(private)
 match_jwt :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !boundary_before(s, i) || !strings.has_prefix(s[i:], "eyJ") {
 		return 0, "", false, 0
 	}
 	j := i + 3
+	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
+	first_end := j
+	if j == i + 3 || j >= len(s) || s[j] != '.' {
+		return 0, "", false, first_end
+	}
+	j += 1
 	start := j
 	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
 	if j == start || j >= len(s) || s[j] != '.' {
-		return 0, "", false, 0
-	}
-	j += 1
-	start = j
-	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
-	if j == start || j >= len(s) || s[j] != '.' {
-		return 0, "", false, 0
+		return 0, "", false, first_end
 	}
 	j += 1
 	for j < len(s) && is_jwt_byte(s[j]) {j += 1}
@@ -305,16 +429,15 @@ is_email_local_byte :: proc(c: u8) -> bool {
 	return is_alnum_byte(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
 }
 
-// 3. local@domain.tld, with the longest domain whose last label is 2+ letters.
+// [A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,} anchored at `i`, with the
+// longest domain whose last label is 2+ letters: the match end, or -1. Also
+// returns where the local part's run ends (a miss can skip to it).
 @(private)
-match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
-	if !is_email_local_byte(s[i]) {
-		return 0, "", false, 0
-	}
+email_at :: proc(s: string, i: int) -> (end: int, local_end: int) {
 	j := i
 	for j < len(s) && is_email_local_byte(s[j]) {j += 1}
-	if j >= len(s) || s[j] != '@' {
-		return 0, "", false, j
+	if j == i || j >= len(s) || s[j] != '@' {
+		return -1, j
 	}
 	d := j + 1
 	e := d
@@ -326,10 +449,50 @@ match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
 		n := k + 1
 		for n < e && is_alpha_byte(s[n]) {n += 1}
 		if n - (k + 1) >= 2 {
-			return n, "[email]", true, 0
+			return n, j
 		}
 	}
-	return 0, "", false, j // the same '@' and domain for every start in the run
+	return -1, j
+}
+
+// 3. local@domain.tld, version 7's rule exactly: an address starts only
+// where the character before is not a local part character (the server's
+// lookbehind reads the original text, so not right after a match either).
+@(private)
+match_email :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !is_email_local_byte(s[i]) || (i > 0 && is_email_local_byte(s[i - 1])) {
+		return 0, "", false, 0
+	}
+	end, local_end := email_at(s, i)
+	if end < 0 {
+		return 0, "", false, local_end // the same '@' and domain for every start in the run
+	}
+	return end, "[email]", true, 0
+}
+
+// 5e. Glued emails (contract version 8), after the long runs: at the end of
+// every `[email]`, an address that starts right there becomes `[email]`
+// too, as many times in a row as one is found. It starts only at an
+// `[email]`, so it is linear.
+@(private)
+match_glued_email :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !strings.has_prefix(s[i:], "[email]") {
+		return 0, "", false, 0
+	}
+	end := i + len("[email]")
+	count := 0
+	for {
+		next, _ := email_at(s, end)
+		if next < 0 {
+			break
+		}
+		end = next
+		count += 1
+	}
+	if count == 0 {
+		return 0, "", false, end
+	}
+	return end, strings.repeat("[email]", count + 1, context.temp_allocator), true, 0
 }
 
 @(private)
@@ -347,7 +510,9 @@ is_path_name_byte :: proc(c: u8) -> bool {
 @(private)
 match_home_windows :: proc(s: string, i: int) -> (int, string, bool, int) {
 	// No word boundary before the drive letter, as on the server: `1C:\Users\ann`.
-	if !is_alpha_byte(s[i]) || i + 9 >= len(s) {
+	// `C:\Users\` is 9 bytes; the name after it may be empty, so a text
+	// that ends right there still becomes `~`, as on the server.
+	if !is_alpha_byte(s[i]) || i + 9 > len(s) {
 		return 0, "", false, 0
 	}
 	if s[i + 1] != ':' || (s[i + 2] != '\\' && s[i + 2] != '/') {
@@ -424,7 +589,7 @@ match_ipv4 :: proc(s: string, i: int) -> (int, string, bool, int) {
 	return j, "[ip]", true, 0
 }
 
-// 5b. \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, only with a digit in it
+// 5b. \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, digit or not
 @(private)
 match_ipv6_full :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !is_hex_byte(s[i]) || !boundary_before(s, i) {
@@ -447,9 +612,8 @@ match_ipv6_full :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !boundary_at(s, j) {
 		return 0, "", false, 0
 	}
-	if !has_digit(s[i:j]) {
-		return j, s[i:j], true, 0 // an address has a digit; keep the text
-	}
+	// Eight groups are an address with or without a digit (contract version
+	// 8); only the short form needs one.
 	return j, "[ip]", true, 0
 }
 
@@ -507,6 +671,33 @@ match_ipv6_short :: proc(s: string, i: int) -> (int, string, bool, int) {
 		return end, "[ip]", true, 0
 	}
 	return end, match, true, 0
+}
+
+@(private)
+is_hex_or_colon_byte :: proc(c: u8) -> bool {
+	return is_hex_byte(c) || c == ':'
+}
+
+// 5d. (?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\[ip\] becomes [ip] when it holds `::`
+// (contract version 8): a short form that ended in an IPv4 address, which
+// the IPv4 rule already replaced (`::ffff:[ip]`, `::[ip]`). One start per
+// run of hex digits and colons, so linear.
+@(private)
+match_ipv6_mapped :: proc(s: string, i: int) -> (int, string, bool, int) {
+	if !is_hex_or_colon_byte(s[i]) || (i > 0 && is_hex_or_colon_byte(s[i - 1])) {
+		return 0, "", false, 0
+	}
+	j := i
+	for j < len(s) && is_hex_or_colon_byte(s[j]) {
+		j += 1
+	}
+	if s[j - 1] != ':' || !strings.has_prefix(s[j:], "[ip]") {
+		return 0, "", false, j
+	}
+	if strings.contains(s[i:j], "::") {
+		return j + 4, "[ip]", true, 0
+	}
+	return j + 4, s[i:j + 4], true, 0
 }
 
 @(private)

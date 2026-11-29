@@ -10,7 +10,7 @@ your main loop.
 * Docs: https://ravensight.io/docs/
 * Privacy: a random device id saved per install, no advertising identifier, a saved player opt-out (`set_tracking_enabled`), no tracking permission prompt needed. What your store label can say: https://ravensight.io/docs/#privacy-label
 * Odin: tested with `dev-2026-08` (the release CI pins)
-* Version 0.7.1. Shipping a build anyone can download? Read "Public builds" below.
+* Version 0.7.2. Shipping a build anyone can download? Read "Public builds" below.
 
 ## Verification status
 
@@ -37,9 +37,10 @@ What has been run, on macOS with Odin `dev-2026-08:8412dc37a`:
   answers, consent and the key) and 15 on campaign links (the id check, once
   per accepted session, a link set while a session is in flight, consent,
   opt out, no key and a playtest run). Not yet run against a live server.
-* Scrub contract version 7 and log severity (0.7.1): `odin test ravensight`
-  runs 194 tests, the shared scrub vectors at version 7 (70 cases) plus a
-  second scrub of each, and `.Error` lines captured as `error`.
+* Scrub contract version 8 (0.7.2): `odin test ravensight` runs 196 tests,
+  the shared scrub vectors at version 8 (132 cases) plus a second scrub of
+  each, and the 51 shared timing cases of 100,000 characters, each inside
+  its 3 second limit.
 * The libcurl transport was run end to end against a local mock server:
   settings, session, batch and feedback requests, the playtest header from
   the command line, and the storage file.
@@ -236,8 +237,10 @@ runs of 32 or more letters, digits and `+ / = _ -` become `[token]`, with or
 without a digit, unless the run is a code name in a call or member place
 (`menu.on_pointer_click_handler`) or a path that starts with `/` or ends
 in a real file extension, every piece made of plain words under 32
-characters (scrub contract version 7); IP addresses become `[ip]`; your home
-folder (the whole name, spaces included) becomes `~`; a URL loses its query and fragment. Your manual
+characters; IP addresses become `[ip]`, IPv6 short forms included (`::1`,
+`fe80::1`, `::ffff:1.2.3.4`); your home folder (the whole name, spaces
+included) becomes `~`; a URL loses its query and fragment, even when it is
+joined to the word before it (scrub contract version 8). Your manual
 `track_error` call is not scrubbed on the device (the server scrubs it) and
 is never blocked by the switch.
 

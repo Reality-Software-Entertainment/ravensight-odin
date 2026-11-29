@@ -91,8 +91,8 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	root, _ := parsed.(json.Object)
 	cases, _ := root["cases"].(json.Array)
 	version, _ := root["version"].(json.Float)
-	testing.expect_value(t, version, 7)
-	testing.expect(t, len(cases) >= 70)
+	testing.expect_value(t, version, 8)
+	testing.expect_value(t, len(cases), 132)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -106,12 +106,59 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	}
 }
 
+// UTF-16 code units in `s`, the unit the vectors file counts in.
+@(private = "file")
+utf16_len :: proc(s: string) -> int {
+	n := 0
+	for r in s {
+		n += r > 0xFFFF ? 2 : 1
+	}
+	return n
+}
+
+// Contract version 8: every timing case scrubs within its limit (linear time).
+@(test)
+test_scrub_shared_timing_cases :: proc(t: ^testing.T) {
+	parsed, err := json.parse_string(SCRUB_VECTORS, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	root, _ := parsed.(json.Object)
+	timing, _ := root["timing"].(json.Object)
+	cases, _ := timing["cases"].(json.Array)
+	length, _ := timing["length"].(json.Float)
+	max_ms, _ := timing["max_ms"].(json.Float)
+	testing.expect_value(t, len(cases), 51)
+	for c in cases {
+		obj, _ := c.(json.Object)
+		name, _ := obj["name"].(json.String)
+		prefix, _ := obj["prefix"].(json.String)
+		unit, _ := obj["repeat"].(json.String)
+		suffix, _ := obj["suffix"].(json.String)
+		u := utf16_len(string(unit))
+		count := (int(length) + u - 1) / u
+		body := strings.repeat(string(unit), count)
+		defer delete(body)
+		input := strings.concatenate({string(prefix), body, string(suffix)})
+		defer delete(input)
+		start := time.tick_now()
+		_ = scrub_error_text(input)
+		elapsed := time.duration_milliseconds(time.tick_since(start))
+		testing.expectf(t, elapsed < max_ms, "timing %s took %v ms", name, elapsed)
+	}
+}
+
 @(test)
 test_scrub_secret_with_slashes_but_paths_survive :: proc(t: ^testing.T) {
 	expect_scrub(t, "aws wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 leaked", "aws [token] leaked")
 	expect_scrub(t, "Assets/Scripts/Inventory2/Slots/InventorySlotController.cs", "Assets/Scripts/Inventory2/Slots/InventorySlotController.cs")
 	// A piece of 32 or more is never a path word.
 	expect_scrub(t, "x/abcdefghijklmnopqrstuvwxyz0123456789", "[token]")
+}
+
+@(test)
+test_scrub_windows_home_at_the_end_of_the_text :: proc(t: ^testing.T) {
+	// The name may be empty: a text that ends right after the folder still loses it.
+	expect_scrub(t, "dir C:\\Users\\", "dir ~")
+	expect_scrub(t, "C:/Users/", "~")
 }
 
 @(test)
@@ -136,7 +183,8 @@ test_scrub_empty_and_plain_text :: proc(t: ^testing.T) {
 @(test)
 test_scrub_ipv6_needs_a_digit_and_urls_lose_userinfo :: proc(t: ^testing.T) {
 	expect_scrub(t, "call Face::Add failed", "call Face::Add failed")
-	expect_scrub(t, "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba", "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba")
+	// Eight groups are an address, digit or not (contract version 8).
+	expect_scrub(t, "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba", "[ip]")
 	expect_scrub(t, "fetch https://admin:hunter2@cdn.example.com/a.png", "fetch https://cdn.example.com/a.png")
 }
 
