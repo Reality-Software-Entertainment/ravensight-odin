@@ -28,6 +28,16 @@ Config property keys reject constructor/prototype, including nested JSON propert
 Experiment keys and variant labels may use those words as string values, matching
 the server contract. Regression coverage distinguishes those cases. Publishing remains held.
 
+## 0.7.2: scrub contract version 8 (November 29, 2026)
+
+Branch `feat/r16-scrub8`. `ravensight/testdata/scrub-vectors.json` is version 8
+(95 cases, 35 timing cases). Before the fix 6 cases failed (URL after `_` and
+after a digit; four IPv6 short forms ending in an IPv4 address); all pass
+now, a second scrub of each changes nothing, and every timing case scrubs
+100,000 characters inside 3 seconds. `odin test ravensight`: 195 tests pass
+on macOS arm64. Not run: Windows, Linux, a live server, a real game. Not
+tagged, pushed to GitHub or published.
+
 ## 0.7.1: scrub contract version 7 and log severity (November 28, 2026)
 
 Branch `feat/scrub-v7`. `ravensight/testdata/scrub-vectors.json` is version 7

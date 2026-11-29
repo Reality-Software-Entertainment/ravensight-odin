@@ -174,14 +174,24 @@ has_digit :: proc(s: string) -> bool {
 	return false
 }
 
-// 1. scheme://[userinfo@]host/path[?query][#fragment] keeps scheme, host and path.
+// A byte of the word before `://` (contract version 8): an ASCII letter or
+// digit, `_`, `+`, `.`, `-`, or any byte of a character outside ASCII.
+@(private)
+is_scheme_byte :: proc(c: u8) -> bool {
+	return is_alnum_byte(c) || c == '_' || c == '+' || c == '.' || c == '-' || c >= 0x80
+}
+
+// 1. scheme://[userinfo@]host/path[?query][#fragment] keeps scheme, host and
+// path. The scheme is the whole word before `://`, from a word boundary
+// where every character outside ASCII is a word character (contract
+// version 8): `1.https://`, `x_https://` and `éhttps://` are URLs too.
 @(private)
 match_url :: proc(s: string, i: int) -> (int, string, bool, int) {
-	if !is_alpha_byte(s[i]) || !boundary_before(s, i) {
+	if !is_scheme_byte(s[i]) || (i > 0 && is_scheme_byte(s[i - 1])) {
 		return 0, "", false, 0
 	}
 	j := i + 1
-	for j < len(s) && (is_alnum_byte(s[j]) || s[j] == '+' || s[j] == '.' || s[j] == '-') {
+	for j < len(s) && is_scheme_byte(s[j]) {
 		j += 1
 	}
 	if !strings.has_prefix(s[j:], "://") {
@@ -453,8 +463,9 @@ match_ipv6_full :: proc(s: string, i: int) -> (int, string, bool, int) {
 	return j, "[ip]", true, 0
 }
 
-// 5c. (\b h(:h){0,6})? :: (h(:h){0,6}\b)?  replaced by [ip] only when the
-// match has a digit; a match without one is kept as it is.
+// 5c. (\b h(:h){0,6})? :: (h(:h){0,6}\b)? (:?\[ip\])?  replaced by [ip]
+// only when the match has a digit or ends in [ip]; a match without either
+// is kept as it is.
 @(private)
 match_ipv6_short :: proc(s: string, i: int) -> (int, string, bool, int) {
 	j := i
@@ -502,8 +513,15 @@ match_ipv6_short :: proc(s: string, i: int) -> (int, string, bool, int) {
 		}
 		break
 	}
+	// A short form that ends in an IPv4 address the IPv4 rule already
+	// replaced (`::ffff:[ip]`, `::[ip]`) is one address (contract version 8).
+	if strings.has_prefix(s[end:], ":[ip]") {
+		end += 5
+	} else if strings.has_prefix(s[end:], "[ip]") {
+		end += 4
+	}
 	match := s[i:end]
-	if has_digit(match) {
+	if has_digit(match) || strings.has_suffix(match, "[ip]") {
 		return end, "[ip]", true, 0
 	}
 	return end, match, true, 0

@@ -3,6 +3,21 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
+## [0.7.2] - 2026-11-29
+
+Scrub contract version 8.
+
+### Fixed
+
+- A URL loses its query and fragment wherever it sits: the scheme is the
+  whole word before `://`, so `1.https://`, `9https://`, `x_https://` and a
+  scheme joined to a letter outside ASCII are URLs too.
+- IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
+  `::1.2.3.4`) become one `[ip]`, like `::1` and `fe80::1` already did.
+- `ravensight/testdata/scrub-vectors.json` is version 8 (95 cases), and the
+  test now runs its 35 timing cases: 100,000 characters each, scrubbed
+  inside the 3 second limit.
+
 ## [0.7.1] - 2026-11-28
 
 Scrub contract version 7 and the shared log severity mapping.

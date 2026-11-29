@@ -91,8 +91,8 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	root, _ := parsed.(json.Object)
 	cases, _ := root["cases"].(json.Array)
 	version, _ := root["version"].(json.Float)
-	testing.expect_value(t, version, 7)
-	testing.expect(t, len(cases) >= 70)
+	testing.expect_value(t, version, 8)
+	testing.expect(t, len(cases) >= 95)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -103,6 +103,46 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 		// Idempotent: text the SDK scrubbed scrubs the same on the server.
 		again := scrub_error_text(got)
 		testing.expectf(t, again == got, "%s: not idempotent, %q then %q", name, got, again)
+	}
+}
+
+// UTF-16 code units in `s`, the unit the vectors file counts in.
+@(private = "file")
+utf16_len :: proc(s: string) -> int {
+	n := 0
+	for r in s {
+		n += r > 0xFFFF ? 2 : 1
+	}
+	return n
+}
+
+// Contract version 8: every timing case scrubs within its limit (linear time).
+@(test)
+test_scrub_shared_timing_cases :: proc(t: ^testing.T) {
+	parsed, err := json.parse_string(SCRUB_VECTORS, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	root, _ := parsed.(json.Object)
+	timing, _ := root["timing"].(json.Object)
+	cases, _ := timing["cases"].(json.Array)
+	length, _ := timing["length"].(json.Float)
+	max_ms, _ := timing["max_ms"].(json.Float)
+	testing.expect(t, len(cases) >= 35)
+	for c in cases {
+		obj, _ := c.(json.Object)
+		name, _ := obj["name"].(json.String)
+		prefix, _ := obj["prefix"].(json.String)
+		unit, _ := obj["repeat"].(json.String)
+		suffix, _ := obj["suffix"].(json.String)
+		u := utf16_len(string(unit))
+		count := (int(length) + u - 1) / u
+		body := strings.repeat(string(unit), count)
+		defer delete(body)
+		input := strings.concatenate({string(prefix), body, string(suffix)})
+		defer delete(input)
+		start := time.tick_now()
+		_ = scrub_error_text(input)
+		elapsed := time.duration_milliseconds(time.tick_since(start))
+		testing.expectf(t, elapsed < max_ms, "timing %s took %v ms", name, elapsed)
 	}
 }
 
