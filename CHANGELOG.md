@@ -5,7 +5,7 @@ may break the API.
 
 ## Unreleased
 
-- Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with `invalid_upload`. Uploads never follow a redirect: a redirect answer is `report_request_failed`. This replaces the earlier check, which took any https host. No API change for games.
+- Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with `invalid_upload`. Uploads never follow a redirect. A redirect or any other answer outside 2xx to the screenshot upload itself is now `upload_failed` (it was `report_request_failed`), the same code every Ravensight SDK uses; a failed request to the Ravensight API is still `report_request_failed`. This replaces the earlier check, which took any https host. No API change for games.
 
 ## [0.7.1] - 2026-11-28
 

@@ -129,7 +129,7 @@ report_string :: proc(obj:json.Object,key:string)->string {v,ok:=obj[key];if !ok
 report_response :: proc(cl:^Client,t:^Transfer,status:int) {
  r:=t.report
  if !report_active(cl,r) {report_done(r,"","report_session_unavailable");return}
- if status<200 || status>=300 {report_done(r,"","report_request_failed");return}
+ if status<200 || status>=300 {report_done(r,"",t.report_stage==.Upload ? "upload_failed" : "report_request_failed");return}
  if t.report_stage==.Upload {r.uploaded=true;report_send(cl,r,.Finalize,fmt.tprintf("/reports/%s/finalize",r.id),"{}");return}
  parsed,ok:=parse_body(t.body_buf[:]);defer if ok {json.destroy_value(parsed)}
  obj,is:=parsed.(json.Object);if !is {report_done(r,"","invalid_response");return}
@@ -139,7 +139,7 @@ report_response :: proc(cl:^Client,t:^Transfer,status:int) {
   // Checked before anything is sent. A later grant for this report (a retry)
   // must name the host the first one did. The upload never follows a redirect
   // (curl's default, set explicitly in start_request), and any answer outside
-  // 2xx is report_request_failed.
+  // 2xx to the upload is upload_failed.
   host,host_ok:=report_upload_host(url,cl.report_upload_allowed_hosts,cl.report_upload_legacy_host_sha256)
   if !host_ok || r.upload_host!="" && !strings.equal_fold(r.upload_host,host) {report_done(r,"","invalid_upload");return}
   if r.upload_host=="" {r.upload_host=strings.clone(host)}

@@ -168,8 +168,21 @@ test_report_upload_refused_grant_sends_nothing :: proc(t:^testing.T) {
  }
 }
 @(test)
+test_report_api_call_failure_stays_report_request_failed :: proc(t:^testing.T) {
+ f:Fake;fake_init(&f);defer fake_destroy(&f)
+ cl:=fake_client(t,&f,Config{disable_lifecycle_events=true});defer close_client(cl);core_want_session(&cl.core);boot_client(t,&f,cl)
+ r,_:=create_report(Report_Input{client_id="fixture-008",message="Bug",png=transmute([]u8)string(REPORT_TEST_PNG),consent=true});defer destroy_report(r)
+ recorded:Report_Recorded;submit_report(cl,r,report_record,&recorded)
+ answer_next(t,&f,"/reports",201,`{"id":"aaaaaaaaaaaaaaaaaaaaaaaa","status":"pending"}`)
+ answer_next(t,&f,"/reports/aaaaaaaaaaaaaaaaaaaaaaaa/upload",302)
+ testing.expect_value(t,recorded.reason,"report_request_failed")
+ testing.expect_value(t,open_request(&f),-1)
+}
+// A redirect or any other answer outside 2xx to the storage upload itself is
+// upload_failed, the code every SDK uses; it is never followed.
+@(test)
 test_report_upload_redirect_is_a_failed_upload :: proc(t:^testing.T) {
- for status in ([]int{301,302,303,307,308}) {
+ for status in ([]int{301,302,303,307,308,0,400,403,500}) {
   f:Fake;fake_init(&f)
   cl:=fake_client(t,&f,Config{disable_lifecycle_events=true});core_want_session(&cl.core);boot_client(t,&f,cl)
   r,_:=create_report(Report_Input{client_id="fixture-007",message="Bug",png=transmute([]u8)string(REPORT_TEST_PNG),consent=true})
@@ -177,7 +190,7 @@ test_report_upload_redirect_is_a_failed_upload :: proc(t:^testing.T) {
   answer_next(t,&f,"/reports",201,`{"id":"aaaaaaaaaaaaaaaaaaaaaaaa","status":"pending"}`)
   answer_next(t,&f,"/reports/aaaaaaaaaaaaaaaaaaaaaaaa/upload",200,`{"url":"https://files.ravensight.io/","fields":{"key":"x"}}`)
   answer_next(t,&f,"https://files.ravensight.io/",status)
-  testing.expectf(t,recorded.reason=="report_request_failed" && !r.pending && !r.uploaded,"status %d",status)
+  testing.expectf(t,recorded.reason=="upload_failed" && !r.pending && !r.uploaded,"status %d",status)
   testing.expectf(t,open_request(&f)==-1,"status %d sent another request",status)
   destroy_report(r);close_client(cl);fake_destroy(&f)
  }
