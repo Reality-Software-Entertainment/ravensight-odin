@@ -15,13 +15,17 @@ Scrub contract version 8.
   outside ASCII and a placeholder before `://` count too. A URL nested in
   another URL's path loses its `user:password@`.
 - IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
-  `::1.2.3.4`) become one `[ip]`, like `::1` and `fe80::1` already did.
+  `::1.2.3.4`) become one `[ip]`, like `::1` and `fe80::1` already did, and
+  a full eight-group address is `[ip]` with or without a digit.
+- A text that ends right after `C:\Users\` loses it too (`~`).
+- Two email addresses glued together (`a@b.com+c@d.com`) both become
+  `[email]`, as on the server.
 - The JWT rule is linear: a long run of `eyJ-` or `-eyJ` no longer takes
   seconds.
 - Whitespace is the server's: a no-break space or an ideographic space ends
   a URL query, and `Bearer` followed by a no-break space is still a token.
-- `ravensight/testdata/scrub-vectors.json` is version 8 (110 cases), and
-  the test now runs its 45 timing cases: 100,000 characters each, scrubbed
+- `ravensight/testdata/scrub-vectors.json` is version 8 (128 cases), and
+  the test now runs its 50 timing cases: 100,000 characters each, scrubbed
   inside the 3 second limit.
 
 ## [0.7.1] - 2026-11-28

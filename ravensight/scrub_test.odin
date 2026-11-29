@@ -92,7 +92,7 @@ test_scrub_shared_vectors :: proc(t: ^testing.T) {
 	cases, _ := root["cases"].(json.Array)
 	version, _ := root["version"].(json.Float)
 	testing.expect_value(t, version, 8)
-	testing.expect(t, len(cases) >= 110)
+	testing.expect_value(t, len(cases), 128)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -126,7 +126,7 @@ test_scrub_shared_timing_cases :: proc(t: ^testing.T) {
 	cases, _ := timing["cases"].(json.Array)
 	length, _ := timing["length"].(json.Float)
 	max_ms, _ := timing["max_ms"].(json.Float)
-	testing.expect(t, len(cases) >= 45)
+	testing.expect_value(t, len(cases), 50)
 	for c in cases {
 		obj, _ := c.(json.Object)
 		name, _ := obj["name"].(json.String)
@@ -155,6 +155,13 @@ test_scrub_secret_with_slashes_but_paths_survive :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_scrub_windows_home_at_the_end_of_the_text :: proc(t: ^testing.T) {
+	// The name may be empty: a text that ends right after the folder still loses it.
+	expect_scrub(t, "dir C:\\Users\\", "dir ~")
+	expect_scrub(t, "C:/Users/", "~")
+}
+
+@(test)
 test_scrub_long_path_with_digits_survives :: proc(t: ^testing.T) {
 	// Every piece between slashes is a path word, and '.' ends the run.
 	path := "src/levels/world2/chapter3_boss_fight_v2/arena_spawner_wave7.odin(142:9)"
@@ -176,7 +183,8 @@ test_scrub_empty_and_plain_text :: proc(t: ^testing.T) {
 @(test)
 test_scrub_ipv6_needs_a_digit_and_urls_lose_userinfo :: proc(t: ^testing.T) {
 	expect_scrub(t, "call Face::Add failed", "call Face::Add failed")
-	expect_scrub(t, "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba", "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba")
+	// Eight groups are an address, digit or not (contract version 8).
+	expect_scrub(t, "aaaa:bbbb:cccc:dddd:eeee:ffff:abcd:dcba", "[ip]")
 	expect_scrub(t, "fetch https://admin:hunter2@cdn.example.com/a.png", "fetch https://cdn.example.com/a.png")
 }
 

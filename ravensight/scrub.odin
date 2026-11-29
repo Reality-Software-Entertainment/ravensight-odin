@@ -470,7 +470,9 @@ is_path_name_byte :: proc(c: u8) -> bool {
 @(private)
 match_home_windows :: proc(s: string, i: int) -> (int, string, bool, int) {
 	// No word boundary before the drive letter, as on the server: `1C:\Users\ann`.
-	if !is_alpha_byte(s[i]) || i + 9 >= len(s) {
+	// `C:\Users\` is 9 bytes; the name after it may be empty, so a text
+	// that ends right there still becomes `~`, as on the server.
+	if !is_alpha_byte(s[i]) || i + 9 > len(s) {
 		return 0, "", false, 0
 	}
 	if s[i + 1] != ':' || (s[i + 2] != '\\' && s[i + 2] != '/') {
@@ -547,7 +549,7 @@ match_ipv4 :: proc(s: string, i: int) -> (int, string, bool, int) {
 	return j, "[ip]", true, 0
 }
 
-// 5b. \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, only with a digit in it
+// 5b. \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, digit or not
 @(private)
 match_ipv6_full :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !is_hex_byte(s[i]) || !boundary_before(s, i) {
@@ -570,9 +572,8 @@ match_ipv6_full :: proc(s: string, i: int) -> (int, string, bool, int) {
 	if !boundary_at(s, j) {
 		return 0, "", false, 0
 	}
-	if !has_digit(s[i:j]) {
-		return j, s[i:j], true, 0 // an address has a digit; keep the text
-	}
+	// Eight groups are an address with or without a digit (contract version
+	// 8); only the short form needs one.
 	return j, "[ip]", true, 0
 }
 
