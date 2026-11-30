@@ -16,7 +16,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-VERSION :: "0.7.1"
+VERSION :: "0.8.0"
 DEFAULT_API_URL :: "https://api.ravensight.io"
 DEFAULT_REQUEST_TIMEOUT_MS :: 15_000
 // shutdown() holds the quit for at most this long by default.
@@ -232,6 +232,10 @@ Client :: struct {
 	multi:              CURLM,
 	protocol:           ^Transfer, // the single in-flight protocol request
 	side:               [dynamic]^Transfer,
+	// The upload host lists for screenshot reports; nil means the built-in
+	// ones. Only this package's tests set them.
+	report_upload_allowed_hosts:      []string,
+	report_upload_legacy_host_sha256: []string,
 	performance:        bool,
 	health_samples:     [dynamic]f64, // frames per second, at most MAX_HEALTH_SAMPLES
 	health_seen:        int,
@@ -240,6 +244,7 @@ Client :: struct {
 	health_sent:        bool,
 	boot_ms:            i64, // process start to create(), ms
 	capture:            Capture_Client, // automatic error capture (errors.odin)
+	positions:          Position_State, // sampled positions (positions.odin)
 	device_json:        string, // owned; the session's device object, "" when none
 	signing_secret:     string, // owned; the session's signing secret, memory only
 	clock_offset_s:     i64,    // serverTime minus the device clock at the session answer
@@ -898,11 +903,16 @@ fetch_suggestions :: proc(client: ^Client) -> bool {
 // `dt` is the last frame's duration in seconds. It only matters with
 // Config.performance: then one frame per second is sampled for the health
 // summary. Left at 0, the frame time is measured between ticks.
+//
+// With sample_positions() set and the game's interval on, tick() also calls
+// the position getter, on this thread, once the interval has passed.
 tick :: proc(client: ^Client, dt: f64 = 0) {
 	if client == nil {
 		return
 	}
 	context.allocator = client.allocator
+	// Before the quiet section: the getter is the game's code.
+	position_tick(client)
 	// Nothing logged while the SDK runs, its callbacks included, is captured.
 	capture_quiet += 1
 	defer capture_quiet -= 1
@@ -942,6 +952,7 @@ shutdown :: proc(client: ^Client, flush_timeout_ms: i64 = QUIT_FLUSH_TIMEOUT_MS)
 	capture_quiet += 1
 	defer capture_quiet -= 1
 
+	stop_sampling_positions(client)
 	capture_drain(client)
 	send_health(client)
 	if client.lifecycle && !client.exited_queued && core_is_active(&client.core) {
@@ -1230,6 +1241,9 @@ start_request :: proc(client: ^Client, path: string, body: string, auth: Auth, e
 	curl_setopt_ptr(easy, CURLOPT_WRITEDATA, t)
 	curl_setopt_slist(easy, CURLOPT_HTTPHEADER, t.headers)
 	curl_setopt_long(easy, CURLOPT_NOSIGNAL, 1)
+	// Never follow a redirect (a 3xx is answered as itself). Already curl's
+	// default; stated so a screenshot upload can never be sent on elsewhere.
+	curl_setopt_long(easy, CURLOPT_FOLLOWLOCATION, 0)
 	curl_setopt_long(easy, CURLOPT_TIMEOUT_MS, c.long(client.request_timeout_ms))
 	curl_setopt_long(easy, CURLOPT_CONNECTTIMEOUT_MS, c.long(min(client.request_timeout_ms, 10_000)))
 	ua := strings.clone_to_cstring(fmt.tprintf("ravensight-odin/%s", VERSION), context.temp_allocator)
@@ -1499,6 +1513,12 @@ handle_protocol_response :: proc(client: ^Client, t: ^Transfer, status: int, ret
 		capture_forget_crash(client, tag)
 	}
 	clear(&client.core.settled_tags)
+	if t.kind == .Session && sig.session_ready {
+		position_session_opened(client)
+	}
+	if ec_answer {
+		position_answer(client, obj)
+	}
 	if t.kind == .Session && sig.session_ready && is_obj {
 		adopt_session_extras(client, obj)
 		if len(client.playtest.token) == 0 {

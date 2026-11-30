@@ -3,6 +3,54 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
+## [0.8.0] - 2026-11-29
+
+Sampled positions for Level heatmaps.
+
+### Added
+
+- `sample_positions(client, getter, user)` and
+  `stop_sampling_positions(client)`. The client reads
+  `positionSampling.intervalSeconds` from the settings and session answers
+  (2, 5, 10, 30 or 60; absent, 0, 1 or anything else is off). `tick()`
+  calls the getter on the game's thread once the interval has passed and
+  sends one `rs_position` event with data
+  `{ rs_kind: "position", rs_x, rs_y, level }` through `track()`. A changed
+  interval starts the wait again; 0 stops it.
+- `set_backgrounded(client, bool)`: nothing is sampled while the game says
+  it is in the background.
+- At most 3,600 samples a session (`MAX_POSITION_SAMPLES`), counted again
+  when a new session opens. Nothing without a key, before consent or while
+  the client is not active. A bad position sends nothing and logs one
+  warning for the run.
+- `position_sample_interval(client)` and `is_sampling_positions(client)`.
+
+Scrub contract version 8.
+
+### Fixed
+
+- A URL loses its query and fragment wherever it sits: after the other
+  rules, a last pass takes the scheme as the whole word before `://`, so
+  `1.https://`, `9https://`, `x_https://`, a scheme joined to a letter
+  outside ASCII and a placeholder before `://` count too. A URL nested in
+  another URL's path loses its `user:password@`.
+- IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
+  `::1.2.3.4`) become one `[ip]`, like `::1` and `fe80::1` already did, and
+  a full eight-group address is `[ip]` with or without a digit.
+- A text that ends right after `C:\Users\` loses it too (`~`).
+- An email address glued to the end of one already scrubbed
+  (`a@b.com+c@d.com`) becomes `[email]` too, as on the server. The email
+  rule itself is unchanged from version 7.
+- The JWT rule is linear: a long run of `eyJ-` or `-eyJ` no longer takes
+  seconds.
+- Whitespace is the server's: a no-break space or an ideographic space ends
+  a URL query, and `Bearer` followed by a no-break space is still a token.
+- `ravensight/testdata/scrub-vectors.json` is version 8 (132 cases), and
+  the test now runs its 51 timing cases: 100,000 characters each, scrubbed
+  inside the 3 second limit.
+
+- Screenshot uploads only go to Ravensight's own file host (or today's storage host until the switch), and are refused before sending otherwise, with `invalid_upload`. Uploads never follow a redirect. A redirect or any other answer outside 2xx to the screenshot upload itself is now `upload_failed` (it was `report_request_failed`), the same code every Ravensight SDK uses; a failed request to the Ravensight API is still `report_request_failed`. This replaces the earlier check, which took any https host. No API change for games.
+
 ## [0.7.1] - 2026-11-28
 
 Scrub contract version 7 and the shared log severity mapping.
