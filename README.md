@@ -892,6 +892,81 @@ ravensight.set_playtest_view_provider(pc, on_view, &game)
   sent as no view. Numbers are rounded to 3 decimals, names lose control
   characters and are cut to 64 characters. Returning false answers no view.
 
+### Game frames for the playtest
+
+The playtest runner has to see your game. It can take a screenshot of the
+window, but on some systems that needs a permission the person running the
+playtest may not have given. Your game can hand the runner its own frames
+instead: register a frame provider next to the time handler, before the
+first `playtest_tick`.
+
+There are two forms. `set_playtest_frame_provider` answers at once: it fills
+a `Playtest_Frame` (the PNG's width, height and bytes) and returns true, or
+returns false for no frame. `set_playtest_deferred_frame_provider` is for a
+game that can only read its screen later in its frame loop, after drawing:
+the SDK hands it a `Playtest_Frame_Delivery`, and the game passes that to
+`playtest_deliver_frame` once, with the frame, when it has it. The answer
+goes to the runner on the next `playtest_tick`.
+
+With raylib, read the screen after drawing and before `EndDrawing`:
+
+```odin
+import rl "vendor:raylib"
+import "vendor:raylib/rlgl"
+
+frame_wanted: Maybe(ravensight.Playtest_Frame_Delivery)
+
+on_frame :: proc(delivery: ravensight.Playtest_Frame_Delivery, user_data: rawptr) {
+	frame_wanted = delivery // the runner asked: send the next drawn frame
+}
+ravensight.set_playtest_deferred_frame_provider(pc, on_frame, nil)
+
+for !rl.WindowShouldClose() {
+	ravensight.playtest_tick(pc, f64(rl.GetFrameTime()) * 1000)
+	update(rl.GetFrameTime() * f32(ravensight.playtest_time_scale(pc)))
+	rl.BeginDrawing()
+	draw_game()
+	if delivery, wanted := frame_wanted.?; wanted {
+		frame_wanted = nil
+		rlgl.DrawRenderBatchActive() // draw what raylib has batched so far
+		image := rl.LoadImageFromScreen()
+		size: i32
+		png := ([^]u8)(rl.ExportImageToMemory(image, ".png", &size))
+		ravensight.playtest_deliver_frame(
+			delivery,
+			ravensight.Playtest_Frame{int(image.width), int(image.height), png[:max(size, 0)]},
+			png != nil && size > 0,
+		)
+		if png != nil {
+			rl.MemFree(png)
+		}
+		rl.UnloadImage(image)
+	}
+	rl.EndDrawing()
+}
+```
+
+* raylib keeps shapes and text in a batch until `EndDrawing`, so without
+  `rlgl.DrawRenderBatchActive()` the image shows only the cleared background.
+* Your game keeps drawing while the runner holds it paused, so frames work
+  while paused and taking one does not run game time.
+* Send the whole drawable area at its pixel size, as the player sees it.
+  `playtest_deliver_frame` copies the bytes before it returns, so you can
+  free them straight after.
+* The runner asks only when the hello offered frames: a provider was
+  registered when the game connected and a time handler was registered too
+  (a game the runner cannot pause offers nothing). Pass `nil` to switch
+  frames off. Registering one form replaces the other.
+* The SDK sends no frame when the provider returns false, gives an image
+  with a side outside 1 to 16,384 pixels, no bytes or more than 16,777,216
+  bytes, or when a deferred provider has not delivered within 2,000 ms of the
+  real time passed to `playtest_tick`. A delivery after that, or a second
+  one, is ignored. Deliver on the game thread, and never after
+  `destroy_playtest_control`.
+* Only the local runner that launched the game reads the frames, over the
+  same loopback channel, in pieces of 36,864 bytes. Nothing is sent to
+  Ravensight, and no frame is taken unless the runner asks.
+
 ## Joining a session from a game server
 
 `session_token(client)` returns the current session token, or `""` until a

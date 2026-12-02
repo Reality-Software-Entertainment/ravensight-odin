@@ -7,10 +7,13 @@
 
 package ravensight
 
+import "core:crypto/hash"
+import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -856,6 +859,311 @@ test_pause_hook_inactive_without_environment :: proc(t: ^testing.T) {
 	testing.expect(t, !web.active)
 }
 
+// --- Game frames (contract section 11, vectors frame) ---------------------------
+
+@(private = "file")
+hex_of :: proc(data: []u8) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for x in data {
+		fmt.sbprintf(&b, "%02x", x)
+	}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+Frame_Source :: struct {
+	kind:     string, // "image", "nothing", "throws", "never"
+	deferred: bool, // the deferred form
+	delivery: string, // "immediate" or "after_frame" (deferred form only)
+	width:    int,
+	height:   int,
+	png:      []u8,
+	calls:    int,
+	pending:  Maybe(Playtest_Frame_Delivery),
+}
+
+// Odin has no exceptions: "throws" is a provider that reports failure.
+@(private = "file")
+frame_now :: proc(frame: ^Playtest_Frame, user_data: rawptr) -> bool {
+	src := (^Frame_Source)(user_data)
+	src.calls += 1
+	if src.kind != "image" {
+		return false
+	}
+	frame^ = Playtest_Frame{src.width, src.height, src.png}
+	return true
+}
+
+@(private = "file")
+src_deliver :: proc(src: ^Frame_Source, delivery: Playtest_Frame_Delivery) {
+	playtest_deliver_frame(delivery, Playtest_Frame{src.width, src.height, src.png}, src.kind == "image")
+}
+
+@(private = "file")
+frame_later :: proc(delivery: Playtest_Frame_Delivery, user_data: rawptr) {
+	src := (^Frame_Source)(user_data)
+	src.calls += 1
+	switch {
+	case src.kind == "never":
+	case src.delivery == "after_frame" && src.kind != "throws":
+		src.pending = delivery
+	case:
+		src_deliver(src, delivery)
+	}
+}
+
+// One frame of 16 ms, then the game draws and hands over a frame it owes.
+@(private = "file")
+frame_tick :: proc(core: ^Playtest_Core, src: ^Frame_Source) {
+	playtest_core_frame(core, 16)
+	if d, has := src.pending.?; has {
+		src.pending = nil
+		src_deliver(src, d)
+	}
+}
+
+@(test)
+test_pause_hook_frame_limits :: proc(t: ^testing.T) {
+	root := vectors(t)
+	l := obj(obj(root["frame"])["limits"])
+	testing.expect_value(t, num(l["chunk_bytes"]), PLAYTEST_FRAME_CHUNK_BYTES)
+	testing.expect_value(t, num(l["max_bytes"]), PLAYTEST_FRAME_MAX_BYTES)
+	testing.expect_value(t, num(l["max_side"]), PLAYTEST_FRAME_MAX_SIDE)
+	testing.expect_value(t, num(l["capture_guard_ms"]), PLAYTEST_FRAME_CAPTURE_GUARD_MS)
+}
+
+@(test)
+test_pause_hook_frame_base64 :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(obj(root["frame"])["base64"])
+	testing.expect(t, len(cases) >= 7)
+	for c in cases {
+		o := obj(c)
+		h := str(o["bytes_hex"])
+		data := make([]u8, len(h) / 2, context.temp_allocator)
+		for i in 0 ..< len(data) {
+			v, _ := strconv.parse_uint(h[2 * i:2 * i + 2], 16)
+			data[i] = u8(v)
+		}
+		b := strings.builder_make(context.temp_allocator)
+		playtest_write_base64(&b, data)
+		testing.expectf(t, strings.to_string(b) == str(o["base64"]), "base64 of %s: %s", h, strings.to_string(b))
+	}
+}
+
+@(test)
+test_pause_hook_frame_hello :: proc(t: ^testing.T) {
+	root := vectors(t)
+	checked := 0
+	for c in arr(obj(root["frame"])["hello"]) {
+		co := obj(c)
+		engine_clock, _ := co["engine_clock"].(json.Boolean)
+		if engine_clock {
+			continue // Odin has no engine clock
+		}
+		checked += 1
+		handler, _ := co["handler"].(json.Boolean)
+		view, _ := co["view3d"].(json.Boolean)
+		frame, _ := co["frame"].(json.Boolean)
+		mode := playtest_hello_mode(false, bool(handler), false, bool(view), bool(frame))
+		core: Playtest_Core
+		playtest_core_init(&core)
+		ch: Playtest_Channel
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		playtest_channel_init(&ch, strings.repeat("a", 64, context.temp_allocator), "run_1", strings.repeat("b", 64, context.temp_allocator), &core, record_line, &sent)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", mode.pause_mode, mode.unscaled_time, mode.capable, mode.offer_view3d, mode.offer_frame)
+		params := obj(obj(parse(sent.lines[len(sent.lines) - 1]))["params"])
+		testing.expectf(t, deep_same(params["capabilities"], obj(co["expect"])["capabilities"]), "case %s", str(co["name"]))
+		playtest_channel_destroy(&ch)
+		playtest_core_destroy(&core)
+	}
+	testing.expect_value(t, checked, 4)
+}
+
+// Runs one frame.requests case with one provider form; true when every step
+// answered as expected.
+@(private = "file")
+run_frame_case :: proc(t: ^testing.T, o: json.Object, deferred: bool) -> bool {
+	core: Playtest_Core
+	playtest_core_init(&core)
+	defer playtest_core_destroy(&core)
+	src := Frame_Source {
+		kind     = str(o["provider"]),
+		deferred = deferred,
+		delivery = str(o["delivery"]),
+	}
+	if img, has_img := o["image"]; has_img {
+		io := obj(img)
+		src.width = int(num(io["width"]))
+		src.height = int(num(io["height"]))
+		src.png = make([]u8, int(num(io["length"])), context.temp_allocator)
+		for i in 0 ..< len(src.png) {
+			src.png[i] = u8((i * 7 + 3) % 256)
+		}
+	}
+	switch {
+	case src.kind == "none":
+	case deferred:
+		core.deferred_frame_provider = frame_later
+		core.frame_data = &src
+	case:
+		core.frame_provider = frame_now
+		core.frame_data = &src
+	}
+	if str(o["start"]) == "paused" {
+		answer, _ := playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":99,"method":"pause"}`), context.temp_allocator)
+		testing.expect(t, strings.contains(answer, `"paused":true`))
+	}
+	all_ok := true
+	for st, n in arr(o["steps"]) {
+		so := obj(st)
+		rq := obj(so["request"])
+		line := fmt.tprintf(`{{"jsonrpc":"2.0","id":%d,"method":%s}}`, n + 1, to_json(rq["method"]))
+		if p, has_p := rq["params"]; has_p {
+			line = fmt.tprintf(`{{"jsonrpc":"2.0","id":%d,"method":%s,"params":%s}}`, n + 1, to_json(rq["method"]), to_json(p))
+		}
+		before_paused, before_scale, before_clock, before_id := core.paused, core.scale, core.clock_ms, core.frame_id
+		watchdog_before := core.watchdog_at
+		answer, waits := playtest_core_handle(&core, parse(line), context.temp_allocator)
+		if waits {
+			// Frames of 16 ms until the answer is out, at most 2,100 ms.
+			for elapsed := 0; len(core.out) == 0 && elapsed < 2100; elapsed += 16 {
+				frame_tick(&core, &src)
+			}
+			lines := playtest_core_take(&core, context.temp_allocator)
+			if len(lines) != 1 {
+				testing.expectf(t, false, "%s step %d: %d lines", str(o["name"]), n, len(lines))
+				return false
+			}
+			answer = strings.clone(lines[0], context.temp_allocator)
+			delete(lines[0], core.out.allocator)
+			testing.expect(t, !playtest_core_busy(&core))
+		}
+		a := obj(parse(answer))
+		expect := obj(so["expect"])
+		ok := same(a["id"], json.Float(f64(n + 1)))
+		if e, has := expect["error"]; has {
+			ok = ok && !waits && same(obj(a["error"])["code"], e) && core.frame_id == before_id && core.watchdog_at == watchdog_before
+		} else {
+			result := obj(a["result"])
+			if want, has_result := expect["result"]; has_result {
+				ok = ok && subset(result, want)
+			}
+			got, has_frame := result["frame"]
+			want := expect["frame"]
+			if _, want_null := want.(json.Null); want_null {
+				_, got_null := got.(json.Null)
+				ok = ok && has_frame && got_null && core.frame_id == before_id
+			} else {
+				fo, wo := obj(got), obj(want)
+				for k, v in wo {
+					if k == "chunk_length" || k == "chunk_sha256" {
+						continue
+					}
+					ok = ok && same(fo[k], v)
+				}
+				// Only a capture carries the size.
+				_, has_width := fo["width"]
+				_, is_chunk := rq["params"]
+				ok = ok && has_width == !is_chunk
+				data, err := base64.decode(str(fo["data"]), allocator = context.temp_allocator)
+				ok = ok && err == nil && same(json.Float(f64(len(data))), wo["chunk_length"])
+				ok = ok && hex_of(hash.hash_bytes(.SHA256, data, context.temp_allocator)) == str(wo["chunk_sha256"])
+			}
+			// The pause and the clock do not move; a paused watchdog is re-armed.
+			ok = ok && core.paused == before_paused && core.scale == before_scale && core.clock_ms == before_clock
+			if core.paused {
+				ok = ok && core.watchdog_at >= watchdog_before
+			}
+		}
+		if !ok {
+			testing.expectf(t, false, "%s (%s) step %d: %.250s", str(o["name"]), deferred ? "deferred" : "immediate", n, answer)
+			all_ok = false
+		}
+	}
+	return all_ok
+}
+
+@(test)
+test_pause_hook_frame_requests :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(obj(root["frame"])["requests"])
+	testing.expect(t, len(cases) >= 13)
+	runs := 0
+	for c in cases {
+		o := obj(c)
+		delivery := str(o["delivery"])
+		// An immediate provider answers inside the call; the deferred form
+		// runs every case (inside the call, after a frame, or never).
+		if delivery == "immediate" {
+			run_frame_case(t, o, false)
+			runs += 1
+		}
+		run_frame_case(t, o, true)
+		runs += 1
+	}
+	testing.expect(t, runs > len(cases))
+}
+
+@(test)
+test_pause_hook_frame_late_and_twice :: proc(t: ^testing.T) {
+	core: Playtest_Core
+	playtest_core_init(&core)
+	defer playtest_core_destroy(&core)
+	src := Frame_Source{kind = "image", delivery = "after_frame", width = 2, height = 2, png = {1, 2, 3}}
+	core.deferred_frame_provider = frame_later
+	core.frame_data = &src
+	// Held: a capture defers later requests until it answers.
+	_, waits := playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":1,"method":"frame"}`), context.temp_allocator)
+	testing.expect(t, waits && playtest_core_busy(&core))
+	held, _ := src.pending.?
+	src.pending = nil
+	for _ in 0 ..< 125 {
+		playtest_core_frame(&core, 16) // 2,000 ms: the guard answers null
+	}
+	lines := playtest_core_take(&core, context.temp_allocator)
+	testing.expect_value(t, len(lines), 1)
+	testing.expect(t, strings.contains(lines[0], `"frame":null`))
+	delete(lines[0], core.out.allocator)
+	// A delivery after the guard is ignored, and so is a second one.
+	src_deliver(&src, held)
+	testing.expect_value(t, len(core.out), 0)
+	testing.expect_value(t, core.frame_id, 0)
+	_, waits = playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":2,"method":"frame"}`), context.temp_allocator)
+	testing.expect(t, waits)
+	again, _ := src.pending.?
+	src_deliver(&src, again)
+	src_deliver(&src, again)
+	lines = playtest_core_take(&core, context.temp_allocator)
+	testing.expect_value(t, len(lines), 1)
+	testing.expect(t, strings.contains(lines[0], `"frame":{"id":1,"width":2,"height":2,"bytes":3,"offset":0,"data":"AQID"}`))
+	delete(lines[0], core.out.allocator)
+	// The runner goes away mid capture: a late delivery is dropped.
+	playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":3,"method":"frame"}`), context.temp_allocator)
+	last, _ := src.pending.?
+	playtest_core_disconnect(&core)
+	src_deliver(&src, last)
+	testing.expect_value(t, len(core.out), 0)
+	testing.expect(t, !playtest_core_busy(&core))
+}
+
+@(test)
+test_pause_hook_frame_public_api :: proc(t: ^testing.T) {
+	control := "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	off := playtest_control_from_values(control, "pt_x", "run_1", "desktop", true)
+	defer destroy_playtest_control(off)
+	src := Frame_Source{kind = "image"}
+	set_playtest_frame_provider(off, frame_now, &src)
+	testing.expect(t, off.core.frame_provider != nil && off.core.frame_data == &src)
+	set_playtest_deferred_frame_provider(off, frame_later, &src)
+	testing.expect(t, off.core.frame_provider == nil && off.core.deferred_frame_provider != nil)
+	set_playtest_deferred_frame_provider(off, nil, &src)
+	testing.expect(t, !playtest_core_offers_frame(&off.core) && off.core.frame_data == nil)
+	// Without a provider frame is an unknown method.
+	answer, _ := playtest_core_handle(&off.core, parse(`{"jsonrpc":"2.0","id":4,"method":"frame"}`), context.temp_allocator)
+	testing.expect(t, strings.contains(answer, `"code":-32601`))
+}
+
 // --- Loopback: the real hook against a small fake runner -----------------------
 
 @(private = "file")
@@ -991,6 +1299,8 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 		},
 	}
 	set_playtest_view_provider(pc, view_source, &src)
+	frames := Frame_Source{kind = "image", width = 4, height = 3, png = make([]u8, 40000, context.temp_allocator)}
+	set_playtest_frame_provider(pc, frame_now, &frames)
 
 	hello, got := wait_line(pc, &r)
 	testing.expect(t, got)
@@ -998,8 +1308,8 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 	hp := obj(obj(parse(hello))["params"])
 	testing.expect_value(t, str(hp["pause_mode"]), "callback")
 	testing.expect_value(t, str(hp["run_id"]), "run_loop")
-	testing.expect_value(t, len(arr(hp["capabilities"])), 6)
-	testing.expect(t, strings.contains(hello, `"state","view3d"]`))
+	testing.expect_value(t, len(arr(hp["capabilities"])), 7)
+	testing.expect(t, strings.contains(hello, `"state","view3d","frame"]`))
 	gc := str(hp["game_challenge"])
 	rc := playtest_new_challenge(context.temp_allocator)
 	runner_send(
@@ -1033,6 +1343,17 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 	testing.expectf(t, num(arr(obj(v3["camera"])["forward"])[2]) == -1 && str(obj(v3["player"])["name"]) == "Player", "state answered %s", state_line)
 	_, has_world := v3["world"]
 	testing.expect(t, !has_world)
+
+	// A frame in two pieces, while paused.
+	runner_send(&r, `{"jsonrpc":"2.0","id":4,"method":"frame"}`)
+	frame_line, _ := wait_line(pc, &r)
+	f1 := obj(obj(obj(parse(frame_line))["result"])["frame"])
+	testing.expectf(t, num(f1["id"]) == 1 && num(f1["bytes"]) == 40000 && len(str(f1["data"])) == 49152, "frame answered %.200s", frame_line)
+	runner_send(&r, `{"jsonrpc":"2.0","id":5,"method":"frame","params":{"id":1,"offset":36864}}`)
+	chunk_line, _ := wait_line(pc, &r)
+	f2 := obj(obj(obj(parse(chunk_line))["result"])["frame"])
+	testing.expectf(t, num(f2["offset"]) == 36864 && len(str(f2["data"])) == 4184, "chunk answered %.200s", chunk_line)
+	testing.expect_value(t, playtest_time_scale(pc), 0)
 
 	// The runner goes away: the game gets its own clock back.
 	net.close(r.conn)

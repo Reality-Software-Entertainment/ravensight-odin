@@ -89,6 +89,35 @@ View3d :: struct {
 // read during the call.
 Playtest_View_Provider :: #type proc(view: ^View3d, user_data: rawptr) -> bool
 
+// One rendered frame for the playtest runner (contract section 11): the
+// whole drawable area of the game's window at its pixel size, as the player
+// sees it, encoded as PNG. Read only by the local runner that launched the
+// game; nothing is sent to Ravensight.
+Playtest_Frame :: struct {
+	width:  int, // the PNG's own size in pixels, 1 to 16384 each
+	height: int,
+	png:    []u8, // the PNG file's bytes, 1 to 16,777,216 of them; copied by the SDK, only read during the call
+}
+
+// The game's frame provider, answering at once: fills frame (zeroed before
+// each call) and returns true, or returns false when there is no frame
+// right now or it cannot be read.
+Playtest_Frame_Provider :: #type proc(frame: ^Playtest_Frame, user_data: rawptr) -> bool
+
+// What a deferred frame provider is handed: pass it back once to
+// playtest_deliver_frame when the frame is ready. A later delivery, a second
+// one, or one after the 2,000 ms capture guard has run out is ignored.
+Playtest_Frame_Delivery :: struct {
+	core:   ^Playtest_Core,
+	ticket: i64,
+}
+
+// The game's frame provider for a game that can only read its screen later
+// in its frame loop (after drawing): keep delivery and call
+// playtest_deliver_frame with it, on the game thread, once the frame is
+// drawn. Delivering inside the call answers at once.
+Playtest_Deferred_Frame_Provider :: #type proc(delivery: Playtest_Frame_Delivery, user_data: rawptr)
+
 // --- Control string, activation, handshake -----------------------------------
 
 // True for exactly 64 lower case hex characters.
@@ -547,6 +576,53 @@ playtest_encode_view3d :: proc(view: View3d, allocator := context.allocator) -> 
 	return strings.to_string(b), true
 }
 
+// --- Game frames (contract section 11) ------------------------------------------
+
+PLAYTEST_FRAME_CHUNK_BYTES :: 36864
+PLAYTEST_FRAME_MAX_BYTES :: 16777216
+PLAYTEST_FRAME_MAX_SIDE :: 16384
+PLAYTEST_FRAME_CAPTURE_GUARD_MS :: 2000.0
+
+@(private = "file")
+BASE64_DIGITS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// Standard base64 (RFC 4648, "+" and "/", padded), written to b.
+playtest_write_base64 :: proc(b: ^strings.Builder, data: []u8) {
+	i := 0
+	for ; i + 3 <= len(data); i += 3 {
+		v := u32(data[i]) << 16 | u32(data[i + 1]) << 8 | u32(data[i + 2])
+		strings.write_byte(b, BASE64_DIGITS[v >> 18 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v >> 12 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v >> 6 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v & 63])
+	}
+	switch len(data) - i {
+	case 1:
+		v := u32(data[i]) << 16
+		strings.write_byte(b, BASE64_DIGITS[v >> 18 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v >> 12 & 63])
+		strings.write_string(b, "==")
+	case 2:
+		v := u32(data[i]) << 16 | u32(data[i + 1]) << 8
+		strings.write_byte(b, BASE64_DIGITS[v >> 18 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v >> 12 & 63])
+		strings.write_byte(b, BASE64_DIGITS[v >> 6 & 63])
+		strings.write_byte(b, '=')
+	}
+}
+
+// A frame the SDK may keep: sides 1 to 16,384, 1 to 16,777,216 bytes.
+playtest_frame_in_limits :: proc(f: Playtest_Frame) -> bool {
+	return(
+		f.width >= 1 &&
+		f.width <= PLAYTEST_FRAME_MAX_SIDE &&
+		f.height >= 1 &&
+		f.height <= PLAYTEST_FRAME_MAX_SIDE &&
+		len(f.png) >= 1 &&
+		len(f.png) <= PLAYTEST_FRAME_MAX_BYTES \
+	)
+}
+
 // --- The time core --------------------------------------------------------------
 
 @(private = "file")
@@ -579,6 +655,20 @@ Playtest_Core :: struct {
 	// nil when the game offers none.
 	view_provider: Playtest_View_Provider,
 	view_data:     rawptr,
+	// The game's frames (contract section 11): an immediate provider answers
+	// inside the request, a deferred one later through playtest_deliver_frame.
+	// At most one is set; with neither, frame is an unknown method.
+	frame_provider:          Playtest_Frame_Provider,
+	deferred_frame_provider: Playtest_Deferred_Frame_Provider,
+	frame_data:              rawptr,
+	capturing:               bool, // a capture waits for its frame
+	capture_id:              i64, // the request id it answers
+	capture_start:           f64, // real ms when it was asked
+	capture_ticket:          i64, // the delivery it waits for; bumped on every capture and when it ends
+	frame_id:                i64, // the current frame's id, 0 before the first one
+	frame_width:             int,
+	frame_height:            int,
+	frame_png:               [dynamic]u8,
 }
 
 playtest_core_init :: proc(c: ^Playtest_Core, initial_scale := 1.0, apply: Playtest_Time_Handler = nil, apply_data: rawptr = nil, allocator := context.allocator) {
@@ -588,6 +678,7 @@ playtest_core_init :: proc(c: ^Playtest_Core, initial_scale := 1.0, apply: Playt
 		apply       = apply,
 		apply_data  = apply_data,
 		out         = make([dynamic]string, allocator),
+		frame_png   = make([dynamic]u8, allocator),
 		watchdog_at = -1,
 		timeout_ms  = PLAYTEST_TIMEOUT_DEFAULT,
 	}
@@ -598,6 +689,7 @@ playtest_core_destroy :: proc(c: ^Playtest_Core) {
 		delete(s, c.out.allocator)
 	}
 	delete(c.out)
+	delete(c.frame_png)
 }
 
 playtest_core_engine_scale :: proc(c: ^Playtest_Core) -> f64 {
@@ -605,19 +697,145 @@ playtest_core_engine_scale :: proc(c: ^Playtest_Core) -> f64 {
 }
 
 playtest_core_busy :: proc(c: ^Playtest_Core) -> bool {
-	return c.advancing
+	return c.advancing || c.capturing
 }
 
+// Whether the game offers frames: a frame provider of either form.
+playtest_core_offers_frame :: proc(c: ^Playtest_Core) -> bool {
+	return c.frame_provider != nil || c.deferred_frame_provider != nil
+}
+
+// The state's keys; with_frame_count false leaves out "frame" (a frame
+// answer puts the frame object there instead).
 @(private = "file")
-write_state :: proc(b: ^strings.Builder, c: ^Playtest_Core) {
+write_state :: proc(b: ^strings.Builder, c: ^Playtest_Core, with_frame_count := true) {
 	strings.write_string(b, `"paused":`)
 	strings.write_string(b, c.paused ? "true" : "false")
 	strings.write_string(b, `,"scale":`)
 	write_number(b, c.scale)
 	strings.write_string(b, `,"clock_ms":`)
 	write_number(b, c.clock_ms)
-	strings.write_string(b, `,"frame":`)
-	strings.write_i64(b, c.frames)
+	if with_frame_count {
+		strings.write_string(b, `,"frame":`)
+		strings.write_i64(b, c.frames)
+	}
+}
+
+// {id, offset, data} of the current frame from offset (with width, height
+// and bytes for a capture), as the value of the answer's "frame".
+@(private = "file")
+write_frame_chunk :: proc(b: ^strings.Builder, c: ^Playtest_Core, offset: int, with_size: bool) {
+	strings.write_string(b, `{"id":`)
+	strings.write_i64(b, c.frame_id)
+	if with_size {
+		strings.write_string(b, `,"width":`)
+		strings.write_int(b, c.frame_width)
+		strings.write_string(b, `,"height":`)
+		strings.write_int(b, c.frame_height)
+		strings.write_string(b, `,"bytes":`)
+		strings.write_int(b, len(c.frame_png))
+	}
+	strings.write_string(b, `,"offset":`)
+	strings.write_int(b, offset)
+	strings.write_string(b, `,"data":"`)
+	count := min(PLAYTEST_FRAME_CHUNK_BYTES, len(c.frame_png) - offset)
+	playtest_write_base64(b, c.frame_png[offset:offset + count])
+	strings.write_string(b, `"}`)
+}
+
+// A capture's answer: a frame in limits becomes the current one (a new id),
+// anything else answers null and keeps the current frame.
+@(private = "file")
+capture_answer :: proc(c: ^Playtest_Core, id: i64, frame: Playtest_Frame, has_frame: bool, allocator: runtime.Allocator) -> string {
+	kept := has_frame && playtest_frame_in_limits(frame)
+	if kept {
+		resize(&c.frame_png, len(frame.png))
+		copy(c.frame_png[:], frame.png)
+		c.frame_width = frame.width
+		c.frame_height = frame.height
+		c.frame_id += 1
+	}
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+	strings.write_i64(&b, id)
+	strings.write_string(&b, `,"result":{`)
+	write_state(&b, c, false)
+	strings.write_string(&b, `,"frame":`)
+	if kept {
+		write_frame_chunk(&b, c, 0, true)
+	} else {
+		strings.write_string(&b, "null")
+	}
+	strings.write_string(&b, "}}")
+	return strings.to_string(b)
+}
+
+// Ends the waiting capture with this frame (or none): its answer joins the
+// lines waiting to be sent, and any later delivery is ignored.
+@(private = "file")
+finish_capture :: proc(c: ^Playtest_Core, frame: Playtest_Frame, has_frame: bool) {
+	c.capturing = false
+	c.capture_ticket += 1
+	append(&c.out, capture_answer(c, c.capture_id, frame, has_frame, c.out.allocator))
+}
+
+// Hands a deferred frame provider's frame back (has_frame false: no frame).
+// Call it once, on the game thread, with the delivery the provider was
+// given; frame.png is copied before it returns. A second call, a call after
+// the 2,000 ms capture guard, or after the runner went away is ignored.
+playtest_deliver_frame :: proc(delivery: Playtest_Frame_Delivery, frame: Playtest_Frame, has_frame := true) {
+	c := delivery.core
+	if c == nil || !c.capturing || delivery.ticket != c.capture_ticket {
+		return
+	}
+	finish_capture(c, frame, has_frame)
+}
+
+// frame: a capture (no id and no offset) or a chunk of the current frame.
+@(private = "file")
+handle_frame :: proc(c: ^Playtest_Core, id: i64, id_value, params: json.Value, allocator: runtime.Allocator) -> (answer: string, deferred: bool) {
+	id_param, has_id := get(params, "id")
+	offset_param, has_offset := get(params, "offset")
+	if has_id || has_offset {
+		fid, int_fid := playtest_int_of(id_param)
+		offset, int_offset := playtest_int_of(offset_param)
+		if !has_id || !has_offset || !int_fid || !int_offset || c.frame_id == 0 || fid != c.frame_id || offset < 0 || offset >= i64(len(c.frame_png)) {
+			return answer_error(id_value, -32602, "id must be the current frame and offset inside it", allocator), false
+		}
+		if c.paused && c.watchdog_at >= 0 {
+			arm(c, c.timeout_ms)
+		}
+		b := strings.builder_make(allocator)
+		strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+		strings.write_i64(&b, id)
+		strings.write_string(&b, `,"result":{`)
+		write_state(&b, c, false)
+		strings.write_string(&b, `,"frame":`)
+		write_frame_chunk(&b, c, int(offset), false)
+		strings.write_string(&b, "}}")
+		return strings.to_string(b), false
+	}
+	if c.paused && c.watchdog_at >= 0 {
+		arm(c, c.timeout_ms)
+	}
+	if c.frame_provider != nil {
+		// A provider that fails, or a frame out of limits, answers null.
+		frame: Playtest_Frame
+		ok := c.frame_provider(&frame, c.frame_data)
+		return capture_answer(c, id, frame, ok, allocator), false
+	}
+	c.capturing = true
+	c.capture_id = id
+	c.capture_start = c.real_now
+	c.capture_ticket += 1
+	c.deferred_frame_provider(Playtest_Frame_Delivery{c, c.capture_ticket}, c.frame_data)
+	if !c.capturing {
+		// Delivered inside the call: answer now, not from a frame.
+		line := pop(&c.out)
+		defer delete(line, c.out.allocator)
+		return strings.clone(line, allocator), false
+	}
+	return "", true
 }
 
 // The state as a JSON object.
@@ -705,7 +923,8 @@ timeout_param :: proc(params: json.Value) -> (t: i64, ok: bool) {
 }
 
 // Handles one request. The answer (owned by the caller), or deferred = true
-// when it comes later from a frame (advance).
+// when it comes later (advance, a deferred frame capture) through the lines
+// waiting to be sent.
 playtest_core_handle :: proc(c: ^Playtest_Core, request: json.Value, allocator := context.allocator) -> (answer: string, deferred: bool) {
 	raw_id, has_id := get(request, "id")
 	id, int_id := playtest_int_of(raw_id)
@@ -808,6 +1027,10 @@ playtest_core_handle :: proc(c: ^Playtest_Core, request: json.Value, allocator :
 		strings.write_string(&b, encoded)
 		strings.write_string(&b, "}}")
 		return strings.to_string(b), false
+	case "frame":
+		if playtest_core_offers_frame(c) {
+			return handle_frame(c, id, id_value, params, allocator)
+		}
 	}
 	return answer_error(id_value, -32601, "unknown method", allocator), false
 }
@@ -848,7 +1071,12 @@ playtest_core_frame :: proc(c: ^Playtest_Core, real_ms: f64, scaled_ms: f64 = -1
 		} else if c.real_now - c.adv.start_real >= c.adv.guard {
 			finish_advance(c, true)
 		}
-	} else if c.paused && c.watchdog_at >= 0 && c.real_now >= c.watchdog_at {
+		return
+	}
+	if c.capturing && c.real_now - c.capture_start >= PLAYTEST_FRAME_CAPTURE_GUARD_MS {
+		finish_capture(c, {}, false) // the capture guard: no frame in time
+	}
+	if c.paused && c.watchdog_at >= 0 && c.real_now >= c.watchdog_at {
 		refused := force_run(c, c.scale)
 		c.watchdog_at = -1
 		b := strings.builder_make(c.out.allocator)
@@ -874,6 +1102,8 @@ playtest_core_take :: proc(c: ^Playtest_Core, allocator := context.allocator) ->
 // handler answers.
 playtest_core_disconnect :: proc(c: ^Playtest_Core) {
 	c.advancing = false
+	c.capturing = false
+	c.capture_ticket += 1 // a late delivery is ignored
 	c.watchdog_at = -1
 	force_run(c, c.initial)
 }
@@ -885,19 +1115,20 @@ Playtest_Hello_Mode :: struct {
 	unscaled_time: string, // "keeps_running", "stops" or "unknown"
 	capable:       bool, // true: the five capabilities, false: []
 	offer_view3d:  bool, // true: "view3d" after "state" (contract section 9)
+	offer_frame:   bool, // true: "frame" last (contract section 11)
 }
 
 // pause_mode, unscaled_time and capabilities for the hello (contract
 // section 3, vectors hello_modes.cases). Odin has no engine clock
 // (engine_clock false): without a handler the hello says "none", "unknown"
 // and [] whatever the game declared.
-// A "none" hello lists nothing, so it never offers the 3D view (vectors
-// view3d.hello).
-playtest_hello_mode :: proc(engine_clock, handler, unscaled_time_stops: bool, view_provider := false) -> Playtest_Hello_Mode {
+// A "none" hello lists nothing, so it never offers the 3D view or frames
+// (vectors view3d.hello, frame.hello).
+playtest_hello_mode :: proc(engine_clock, handler, unscaled_time_stops: bool, view_provider := false, frame_provider := false) -> Playtest_Hello_Mode {
 	if !engine_clock && !handler {
-		return {"none", "unknown", false, false}
+		return {"none", "unknown", false, false, false}
 	}
-	return {handler ? "callback" : "engine", handler && unscaled_time_stops ? "stops" : "keeps_running", true, view_provider}
+	return {handler ? "callback" : "engine", handler && unscaled_time_stops ? "stops" : "keeps_running", true, view_provider, frame_provider}
 }
 
 // --- The line protocol (no sockets) --------------------------------------------
@@ -957,8 +1188,9 @@ channel_send :: proc(ch: ^Playtest_Channel, line: string) {
 }
 
 // Step 1, once connected. capable: the game registered a time handler.
-// offer_view3d: it registered a view provider too.
-playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engine, pause_mode, unscaled_time: string, capable: bool, offer_view3d := false) {
+// offer_view3d: it registered a view provider too. offer_frame: and a frame
+// provider ("frame" goes last).
+playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engine, pause_mode, unscaled_time: string, capable: bool, offer_view3d := false, offer_frame := false) {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"jsonrpc":"2.0","id":0,"method":"hello","params":{"protocol":1,"game_challenge":`)
 	write_escaped(&b, ch.game_challenge)
@@ -973,10 +1205,15 @@ playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engi
 	strings.write_string(&b, `,"capabilities":`)
 	if !capable {
 		strings.write_string(&b, "[]")
-	} else if offer_view3d {
-		strings.write_string(&b, `["pause","resume","time_scale","advance","state","view3d"]`)
 	} else {
-		strings.write_string(&b, `["pause","resume","time_scale","advance","state"]`)
+		strings.write_string(&b, `["pause","resume","time_scale","advance","state"`)
+		if offer_view3d {
+			strings.write_string(&b, `,"view3d"`)
+		}
+		if offer_frame {
+			strings.write_string(&b, `,"frame"`)
+		}
+		strings.write_byte(&b, ']')
 	}
 	strings.write_string(&b, `,"pause_mode":`)
 	write_escaped(&b, pause_mode)
@@ -1184,6 +1421,33 @@ set_playtest_view_provider :: proc(pc: ^Playtest_Control, provider: Playtest_Vie
 	pc.core.view_data = provider == nil ? nil : user_data
 }
 
+// Opts in to game frames (contract section 11): the runner sees the game
+// through PNGs the game takes itself, with no screen capture permission.
+// provider fills the frame now and returns true, or returns false when there
+// is none. Called on the game thread from playtest_tick, only when the
+// runner asks for a frame. Register it before the first playtest_tick, with
+// a time handler: a game the runner cannot pause offers no frames. A nil
+// provider switches frames off. Replaces a deferred provider.
+set_playtest_frame_provider :: proc(pc: ^Playtest_Control, provider: Playtest_Frame_Provider, user_data: rawptr = nil) {
+	pc.core.deferred_frame_provider = nil
+	pc.core.frame_provider = provider
+	pc.core.frame_data = provider == nil ? nil : user_data
+}
+
+// The same, for a game that can only read its frame later in its frame loop
+// (after drawing): provider is called from playtest_tick with a delivery,
+// and the game passes that delivery to playtest_deliver_frame once, on the
+// game thread, when it has the PNG. The runner's answer goes out on the
+// next playtest_tick, or with no frame when 2,000 ms of real time (as
+// passed to playtest_tick) go by without one. Do not deliver after
+// destroy_playtest_control. Replaces an immediate provider; nil switches
+// frames off.
+set_playtest_deferred_frame_provider :: proc(pc: ^Playtest_Control, provider: Playtest_Deferred_Frame_Provider, user_data: rawptr = nil) {
+	pc.core.frame_provider = nil
+	pc.core.deferred_frame_provider = provider
+	pc.core.frame_data = provider == nil ? nil : user_data
+}
+
 // The scale the game should run at this frame: 0 paused, else the running
 // scale (1 unless the runner asked for slow motion).
 playtest_time_scale :: proc(pc: ^Playtest_Control) -> f64 {
@@ -1225,9 +1489,9 @@ on_connected :: proc(pc: ^Playtest_Control) {
 	pc.connecting = false
 	pc.connected = true
 	// Odin has no engine clock: "callback" with a handler, else "none".
-	// The 3D view is offered only with a provider registered now, and never by a "none" hello.
-	mode := playtest_hello_mode(false, pc.handler != nil, pc.unscaled_time_stops, pc.core.view_provider != nil)
-	playtest_channel_say_hello(&pc.channel, "odin", VERSION, pc.engine, mode.pause_mode, mode.unscaled_time, mode.capable, mode.offer_view3d)
+	// The 3D view and frames are offered only with a provider registered now, and never by a "none" hello.
+	mode := playtest_hello_mode(false, pc.handler != nil, pc.unscaled_time_stops, pc.core.view_provider != nil, playtest_core_offers_frame(&pc.core))
+	playtest_channel_say_hello(&pc.channel, "odin", VERSION, pc.engine, mode.pause_mode, mode.unscaled_time, mode.capable, mode.offer_view3d, mode.offer_frame)
 }
 
 @(private = "file")

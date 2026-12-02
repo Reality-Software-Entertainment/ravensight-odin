@@ -7,6 +7,16 @@ may break the API.
 
 ### Added
 
+- Game frames for the playtest: `set_playtest_frame_provider` (fills a
+  `Playtest_Frame` now) or `set_playtest_deferred_frame_provider` (hands the
+  frame back later through `playtest_deliver_frame`, for a game that reads
+  its screen after drawing). With a provider and a time handler the hello
+  offers `frame`, and the runner sees the game through the PNGs the game
+  takes itself, sent in pieces of 36,864 bytes, so it needs no screen
+  capture permission. A provider that returns false, gives an image over the
+  limits or nothing within 2,000 ms answers no frame. Read only by the local
+  runner; nothing is sent to Ravensight. Checked against the `frame` section
+  of `pause-hook-vectors.json`.
 - An opt-in 3D view for the playtest: `set_playtest_view_provider` with
   `View3d` (camera, optional player and level bounds, in metres with Y up).
   With a provider and a time handler the hello offers `view3d`, and a
