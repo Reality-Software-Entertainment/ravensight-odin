@@ -169,7 +169,10 @@ playtest_same_hex :: proc(a, b: string) -> bool {
 	return crypto.compare_constant_time(transmute([]u8)a, transmute([]u8)b) == 1
 }
 
-// A fresh challenge: 32 bytes from the system's cryptographic generator.
+// A fresh challenge: 32 bytes from the system's cryptographic generator
+// (core:crypto rand_bytes: BCryptGenRandom on Windows, arc4random_buf on
+// macOS, the getrandom system call on Linux; a failure panics, never a
+// weaker source).
 playtest_new_challenge :: proc(allocator := context.allocator) -> string {
 	raw: [32]u8
 	crypto.rand_bytes(raw[:])
@@ -453,17 +456,36 @@ arm :: proc(c: ^Playtest_Core, t: i64) {
 	c.watchdog_at = c.real_now + f64(t)
 }
 
+// Asks the game's handler, when the scale the game runs at changes; false
+// when it refused.
+@(private = "file")
+ask :: proc(c: ^Playtest_Core, target: f64) -> bool {
+	if c.apply == nil || abs(target - playtest_core_engine_scale(c)) <= 1e-9 {
+		return true
+	}
+	return c.apply(target, c.apply_data)
+}
+
+// A runner's request: a refusal leaves the state as it was.
 @(private = "file")
 move :: proc(c: ^Playtest_Core, paused: bool, scale: f64) -> bool {
-	target := paused ? 0 : scale
-	if c.apply != nil && abs(target - playtest_core_engine_scale(c)) > 1e-9 {
-		if !c.apply(target, c.apply_data) {
-			return false
-		}
+	if !ask(c, paused ? 0 : scale) {
+		return false
 	}
 	c.paused = paused
 	c.scale = scale
 	return true
+}
+
+// The watchdog or a lost runner (contract section 4, rules 1 and 2): the
+// handler is asked once and the game runs at scale whatever it answers.
+// true when the handler refused.
+@(private = "file")
+force_run :: proc(c: ^Playtest_Core, scale: f64) -> (refused: bool) {
+	refused = !ask(c, scale)
+	c.paused = false
+	c.scale = scale
+	return
 }
 
 @(private = "file")
@@ -593,11 +615,13 @@ playtest_core_frame :: proc(c: ^Playtest_Core, real_ms: f64, scaled_ms: f64 = -1
 			finish_advance(c, true)
 		}
 	} else if c.paused && c.watchdog_at >= 0 && c.real_now >= c.watchdog_at {
-		move(c, false, c.scale)
+		refused := force_run(c, c.scale)
 		c.watchdog_at = -1
 		b := strings.builder_make(c.out.allocator)
 		strings.write_string(&b, `{"jsonrpc":"2.0","method":"auto_resumed","params":{"reason":"timeout","clock_ms":`)
 		write_number(&b, c.clock_ms)
+		strings.write_string(&b, `,"handler_refused":`)
+		strings.write_string(&b, refused ? "true" : "false")
 		strings.write_string(&b, "}}")
 		append(&c.out, strings.to_string(b))
 	}
@@ -612,14 +636,31 @@ playtest_core_take :: proc(c: ^Playtest_Core, allocator := context.allocator) ->
 	return taken
 }
 
-// The runner is gone: the game's own clock comes back.
+// The runner is gone: the game's own clock comes back, whatever the
+// handler answers.
 playtest_core_disconnect :: proc(c: ^Playtest_Core) {
 	c.advancing = false
 	c.watchdog_at = -1
-	if !move(c, false, c.initial) {
-		c.paused = false
-		c.scale = c.initial
+	force_run(c, c.initial)
+}
+
+// --- What the hello says ----------------------------------------------------------
+
+Playtest_Hello_Mode :: struct {
+	pause_mode:    string, // "engine", "callback" or "none"
+	unscaled_time: string, // "keeps_running", "stops" or "unknown"
+	capable:       bool, // true: the five capabilities, false: []
+}
+
+// pause_mode, unscaled_time and capabilities for the hello (contract
+// section 3, vectors hello_modes.cases). Odin has no engine clock
+// (engine_clock false): without a handler the hello says "none", "unknown"
+// and [] whatever the game declared.
+playtest_hello_mode :: proc(engine_clock, handler, unscaled_time_stops: bool) -> Playtest_Hello_Mode {
+	if !engine_clock && !handler {
+		return {"none", "unknown", false}
 	}
+	return {handler ? "callback" : "engine", handler && unscaled_time_stops ? "stops" : "keeps_running", true}
 }
 
 // --- The line protocol (no sockets) --------------------------------------------
@@ -878,7 +919,10 @@ destroy_playtest_control :: proc(pc: ^Playtest_Control) {
 // The game's handler. Register it right after create, before the first
 // playtest_tick: the hello goes out on the tick that connects, and only a
 // game with a handler says it can be paused. unscaled_time_stops: true when
-// nothing driven by real time moves while the game is paused.
+// nothing driven by real time moves while the game is paused. Returning
+// false refuses a runner's request; a pause that times out or a runner that
+// goes away resumes the game whatever the handler returns (it is called
+// once with the running scale).
 set_playtest_time_handler :: proc(pc: ^Playtest_Control, handler: Playtest_Time_Handler, user_data: rawptr = nil, unscaled_time_stops := false) {
 	pc.handler = handler
 	pc.handler_data = user_data
@@ -925,16 +969,9 @@ playtest_control_close :: proc(pc: ^Playtest_Control) {
 on_connected :: proc(pc: ^Playtest_Control) {
 	pc.connecting = false
 	pc.connected = true
-	capable := pc.handler != nil
-	playtest_channel_say_hello(
-		&pc.channel,
-		"odin",
-		VERSION,
-		pc.engine,
-		capable ? "callback" : "none",
-		capable ? (pc.unscaled_time_stops ? "stops" : "keeps_running") : "unknown",
-		capable,
-	)
+	// Odin has no engine clock: "callback" with a handler, else "none".
+	mode := playtest_hello_mode(false, pc.handler != nil, pc.unscaled_time_stops)
+	playtest_channel_say_hello(&pc.channel, "odin", VERSION, pc.engine, mode.pause_mode, mode.unscaled_time, mode.capable)
 }
 
 @(private = "file")

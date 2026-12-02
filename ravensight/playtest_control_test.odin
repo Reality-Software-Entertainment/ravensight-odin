@@ -185,16 +185,33 @@ test_pause_hook_sessions :: proc(t: ^testing.T) {
 	root := vectors(t)
 	sessions := arr(root["sessions"])
 	testing.expect(t, len(sessions) >= 8)
+	with_handler := 0
 	for s in sessions {
 		so := obj(s)
+		// "handler": true runs with a recording game handler that accepts
+		// until a handler_refuses step says otherwise.
+		h, _ := so["handler"].(json.Boolean)
+		recording := bool(h)
+		rec := Recorder{last = -1}
 		core: Playtest_Core
-		playtest_core_init(&core)
+		if recording {
+			with_handler += 1
+			playtest_core_init(&core, 1, record_apply, &rec)
+		} else {
+			playtest_core_init(&core)
+		}
 		defer playtest_core_destroy(&core)
 		held := make([dynamic]json.Value, context.temp_allocator)
 		for step in arr(so["steps"]) {
 			st := obj(step)
 			ok := true
-			if f, has := st["frame"]; has {
+			if hr, has_refuses := st["handler_refuses"]; has_refuses {
+				b, _ := hr.(json.Boolean)
+				rec.refuses = bool(b)
+				ok = recording
+			} else if hs, has_hs := st["expect_handler_scale"]; has_hs {
+				ok = recording && abs(rec.last - num(hs)) < 1e-9
+			} else if f, has := st["frame"]; has {
 				fo := obj(f)
 				scaled := -1.0
 				if sm, has_scaled := fo["scaled_ms"]; has_scaled {
@@ -209,6 +226,8 @@ test_pause_hook_sessions :: proc(t: ^testing.T) {
 				answer, deferred := playtest_core_handle(&core, r, context.temp_allocator)
 				if _, is_text := st["expect"].(json.String); is_text {
 					ok = deferred
+				} else if code, is_error := obj(st["expect"])["error"]; is_error {
+					ok = !deferred && same(obj(obj(parse(answer))["error"])["code"], code)
 				} else {
 					ok = !deferred && subset(obj(parse(answer))["result"], obj(st["expect"])["result"])
 				}
@@ -241,6 +260,96 @@ test_pause_hook_sessions :: proc(t: ^testing.T) {
 			testing.expectf(t, ok, "session %s, step %s", str(so["name"]), to_json(step))
 		}
 	}
+	testing.expect(t, with_handler >= 3)
+}
+
+@(private = "file")
+Recorder :: struct {
+	refuses: bool,
+	last:    f64,
+}
+
+// The recording game handler of the "handler": true sessions.
+@(private = "file")
+record_apply :: proc(scale: f64, user_data: rawptr) -> bool {
+	r := (^Recorder)(user_data)
+	r.last = scale
+	return !r.refuses
+}
+
+@(test)
+test_pause_hook_hello_modes :: proc(t: ^testing.T) {
+	root := vectors(t)
+	checked := 0
+	for c in arr(obj(root["hello_modes"])["cases"]) {
+		co := obj(c)
+		engine_clock, _ := co["engine_clock"].(json.Boolean)
+		if engine_clock {
+			continue // Odin has no engine clock
+		}
+		checked += 1
+		handler, _ := co["handler"].(json.Boolean)
+		stops, _ := co["unscaled_time_stops"].(json.Boolean)
+		mode := playtest_hello_mode(false, bool(handler), bool(stops))
+		// The hello the channel sends for this mode.
+		core: Playtest_Core
+		playtest_core_init(&core)
+		ch: Playtest_Channel
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		playtest_channel_init(&ch, strings.repeat("a", 64, context.temp_allocator), "run_1", strings.repeat("b", 64, context.temp_allocator), &core, record_line, &sent)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", mode.pause_mode, mode.unscaled_time, mode.capable)
+		params := obj(obj(parse(sent.lines[len(sent.lines) - 1]))["params"])
+		expect := obj(co["expect"])
+		ok :=
+			str(params["pause_mode"]) == str(expect["pause_mode"]) &&
+			str(params["unscaled_time"]) == str(expect["unscaled_time"]) &&
+			same(params["capabilities"], expect["capabilities"])
+		testing.expectf(t, ok, "case %s", str(co["name"]))
+		playtest_channel_destroy(&ch)
+		playtest_core_destroy(&core)
+	}
+	testing.expect_value(t, checked, 4)
+}
+
+@(test)
+test_pause_hook_watchdog_without_handler_says_not_refused :: proc(t: ^testing.T) {
+	core: Playtest_Core
+	playtest_core_init(&core)
+	defer playtest_core_destroy(&core)
+	playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":1,"method":"pause","params":{"timeout_ms":1000}}`), context.temp_allocator)
+	playtest_core_frame(&core, 1000)
+	lines := playtest_core_take(&core, context.temp_allocator)
+	testing.expect_value(t, len(lines), 1)
+	if len(lines) == 1 {
+		refused, is_bool := obj(obj(parse(lines[0]))["params"])["handler_refused"].(json.Boolean)
+		testing.expect(t, is_bool && !bool(refused))
+		delete(lines[0], core.out.allocator)
+	}
+	testing.expect(t, !core.paused)
+}
+
+@(test)
+test_pause_hook_watchdog_asks_a_refusing_handler_once :: proc(t: ^testing.T) {
+	rec := Recorder{last = -1}
+	calls := 0
+	core: Playtest_Core
+	playtest_core_init(&core, 1, record_apply, &rec)
+	defer playtest_core_destroy(&core)
+	playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":1,"method":"pause","params":{"timeout_ms":1000}}`), context.temp_allocator)
+	rec.refuses = true
+	rec.last = -1
+	playtest_core_frame(&core, 1000)
+	testing.expect_value(t, rec.last, 1.0)
+	testing.expect(t, !core.paused && playtest_core_engine_scale(&core) == 1)
+	rec.last = -1
+	playtest_core_frame(&core, 5000)
+	testing.expect_value(t, rec.last, -1.0) // no retry
+	for line in playtest_core_take(&core, context.temp_allocator) {
+		testing.expect(t, strings.contains(line, `"handler_refused":true`))
+		calls += 1
+		delete(line, core.out.allocator)
+	}
+	testing.expect_value(t, calls, 1)
 }
 
 @(private = "file")
