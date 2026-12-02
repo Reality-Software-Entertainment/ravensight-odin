@@ -511,6 +511,332 @@ test_pause_hook_handshake_game_side :: proc(t: ^testing.T) {
 	}
 }
 
+// --- The 3D view (contract section 9, vectors view3d) ---------------------------
+
+// The same keys, the same array items in order, numbers within 0.001.
+@(private = "file")
+deep_same :: proc(a, b: json.Value) -> bool {
+	#partial switch x in a {
+	case json.Float, json.Integer:
+		#partial switch y in b {
+		case json.Float, json.Integer:
+			return abs(num(a) - num(b)) < 0.001
+		}
+		return false
+	case json.Array:
+		y, is_arr := b.(json.Array)
+		if !is_arr || len(x) != len(y) {
+			return false
+		}
+		for item, i in x {
+			if !deep_same(item, y[i]) {
+				return false
+			}
+		}
+		return true
+	case json.Object:
+		y, is_obj := b.(json.Object)
+		if !is_obj || len(x) != len(y) {
+			return false
+		}
+		for k, item in x {
+			other, has := y[k]
+			if !has || !deep_same(item, other) {
+				return false
+			}
+		}
+		return true
+	}
+	return to_json(a) == to_json(b)
+}
+
+// A vectors number: "NaN", "Infinity" and "-Infinity" stand for those numbers.
+@(private = "file")
+number_of :: proc(v: json.Value) -> (f64, bool) {
+	#partial switch x in v {
+	case json.Float:
+		return f64(x), true
+	case json.Integer:
+		return f64(x), true
+	case json.String:
+		switch string(x) {
+		case "NaN":
+			return math.nan_f64(), true
+		case "Infinity":
+			return math.inf_f64(1), true
+		case "-Infinity":
+			return math.inf_f64(-1), true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
+vec_of :: proc(v: json.Value, out: ^[3]f64) -> bool {
+	a, is_arr := v.(json.Array)
+	if !is_arr || len(a) != 3 {
+		return false
+	}
+	for item, i in a {
+		n, ok := number_of(item)
+		if !ok {
+			return false
+		}
+		out[i] = n
+	}
+	return true
+}
+
+// The vectors' view as the game's provider would fill it. has_view false:
+// no camera, the provider reports no view. representable false: the input
+// cannot be built at all (a vector of two numbers), which the [3]f64 type
+// rules out; such a row must expect no view.
+@(private = "file")
+view_of :: proc(v: json.Value) -> (view: View3d, has_view: bool, representable: bool) {
+	representable = true
+	root, is_obj := v.(json.Object)
+	if !is_obj {
+		return
+	}
+	cam, has_cam := root["camera"].(json.Object)
+	if !has_cam {
+		return
+	}
+	if !vec_of(cam["position"], &view.camera_position) || !vec_of(cam["forward"], &view.camera_forward) || !vec_of(cam["up"], &view.camera_up) {
+		representable = false
+		return
+	}
+	obstructed, _ := cam["obstructed"].(json.Boolean)
+	view.obstructed = bool(obstructed)
+	view.obstructed_by = str(cam["obstructed_by"])
+	if p, has_player := root["player"].(json.Object); has_player {
+		player: View3d_Player
+		player.name = str(p["name"])
+		if !vec_of(p["position"], &player.position) || !vec_of(p["velocity"], &player.velocity) {
+			representable = false
+			return
+		}
+		grounded, _ := p["grounded"].(json.Boolean)
+		against, _ := p["against_wall"].(json.Boolean)
+		player.grounded = bool(grounded)
+		player.against_wall = bool(against)
+		view.player = player
+	}
+	if w, has_world := root["world"].(json.Object); has_world {
+		world: View3d_World
+		if !vec_of(w["min"], &world.min) || !vec_of(w["max"], &world.max) {
+			representable = false
+			return
+		}
+		view.world = world
+	}
+	paused, _ := root["game_paused"].(json.Boolean)
+	view.game_paused = bool(paused)
+	has_view = true
+	return
+}
+
+@(private = "file")
+View_Source :: struct {
+	kind:  string, // "view", "no_view", "throws"
+	view:  View3d,
+	calls: int,
+}
+
+// Odin has no exceptions: "throws" is a provider that reports failure.
+@(private = "file")
+view_source :: proc(view: ^View3d, user_data: rawptr) -> bool {
+	src := (^View_Source)(user_data)
+	src.calls += 1
+	if src.kind != "view" {
+		return false
+	}
+	view^ = src.view
+	return true
+}
+
+@(test)
+test_pause_hook_view3d_limits :: proc(t: ^testing.T) {
+	root := vectors(t)
+	l := obj(obj(root["view3d"])["limits"])
+	testing.expect_value(t, num(l["max_bytes"]), PLAYTEST_VIEW3D_MAX_BYTES)
+	testing.expect_value(t, num(l["max_name_chars"]), PLAYTEST_VIEW3D_MAX_NAME_CHARS)
+	testing.expect_value(t, num(l["max_abs"]), PLAYTEST_VIEW3D_MAX_ABS)
+	testing.expect_value(t, num(l["min_direction_length"]), PLAYTEST_VIEW3D_MIN_DIRECTION)
+	testing.expect_value(t, num(l["decimals"]), PLAYTEST_VIEW3D_DECIMALS)
+}
+
+@(test)
+test_pause_hook_view3d_encode :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(obj(root["view3d"])["encode"])
+	testing.expect(t, len(cases) >= 20)
+	for c in cases {
+		o := obj(c)
+		expect := o["expect"]
+		_, expect_null := expect.(json.Null)
+		view, has_view, representable := view_of(o["view"])
+		ok: bool
+		text: string
+		if !representable {
+			ok = expect_null // the type cannot carry it; the row must be no view
+		} else {
+			encoded := false
+			if has_view {
+				text, encoded = playtest_encode_view3d(view, context.temp_allocator)
+			}
+			if expect_null {
+				ok = !encoded
+			} else {
+				got, err := json.parse_string(text, .JSON, allocator = context.temp_allocator)
+				ok =
+					encoded &&
+					err == .None &&
+					deep_same(got, expect) &&
+					!strings.contains(text, "-0,") &&
+					!strings.contains(text, "-0]") &&
+					!strings.contains(text, "NaN") &&
+					!strings.contains(text, "Inf")
+			}
+		}
+		testing.expectf(t, ok, "encode %s: %s", str(o["name"]), text)
+	}
+}
+
+@(test)
+test_pause_hook_view3d_requests :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(obj(root["view3d"])["requests"])
+	testing.expect(t, len(cases) >= 10)
+	for c in cases {
+		o := obj(c)
+		core: Playtest_Core
+		playtest_core_init(&core)
+		defer playtest_core_destroy(&core)
+		src := View_Source{kind = str(o["provider"])}
+		view, _, representable := view_of(o["view"])
+		testing.expect(t, representable)
+		src.view = view
+		if src.kind != "none" {
+			core.view_provider = view_source
+			core.view_data = &src
+		}
+		if str(o["start"]) == "paused" {
+			playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":9,"method":"pause","params":{"timeout_ms":1000}}`), context.temp_allocator)
+		}
+		before_paused, before_scale := core.paused, core.scale
+		// A state request re-arms the watchdog: 900 ms, the request, 900 ms more stays paused.
+		playtest_core_frame(&core, 900)
+		answer, deferred := playtest_core_handle(&core, o["request"], context.temp_allocator)
+		a := parse(answer)
+		expect := obj(o["expect"])
+		ok: bool
+		if e, has := expect["error"]; has {
+			err := obj(obj(a)["error"])
+			ok =
+				!deferred &&
+				same(err["code"], e) &&
+				subset(core_state(&core), expect["after"]) &&
+				core.paused == before_paused &&
+				core.scale == before_scale &&
+				src.calls == 0
+		} else {
+			result := obj(obj(a)["result"])
+			ok = !deferred && subset(result, expect["result"])
+			got, has_view3d := result["view3d"]
+			if _, no_view := expect["no_view3d"]; no_view {
+				ok = ok && !has_view3d
+			}
+			if want, has_want := expect["view3d"]; has_want {
+				ok = ok && has_view3d && deep_same(got, want)
+			}
+			if ok && core.paused {
+				playtest_core_frame(&core, 900)
+				lines := playtest_core_take(&core, context.temp_allocator)
+				ok = core.paused && len(lines) == 0
+			}
+		}
+		testing.expectf(t, ok, "request %s: %s", str(o["name"]), answer)
+	}
+}
+
+@(test)
+test_pause_hook_view3d_hello :: proc(t: ^testing.T) {
+	root := vectors(t)
+	checked := 0
+	for c in arr(obj(root["view3d"])["hello"]) {
+		co := obj(c)
+		engine_clock, _ := co["engine_clock"].(json.Boolean)
+		if engine_clock {
+			continue // Odin has no engine clock
+		}
+		checked += 1
+		handler, _ := co["handler"].(json.Boolean)
+		offered, _ := co["view3d"].(json.Boolean)
+		mode := playtest_hello_mode(false, bool(handler), false, bool(offered))
+		core: Playtest_Core
+		playtest_core_init(&core)
+		ch: Playtest_Channel
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		playtest_channel_init(&ch, strings.repeat("a", 64, context.temp_allocator), "run_1", strings.repeat("b", 64, context.temp_allocator), &core, record_line, &sent)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", mode.pause_mode, mode.unscaled_time, mode.capable, mode.offer_view3d)
+		params := obj(obj(parse(sent.lines[len(sent.lines) - 1]))["params"])
+		testing.expectf(t, deep_same(params["capabilities"], obj(co["expect"])["capabilities"]), "case %s", str(co["name"]))
+		playtest_channel_destroy(&ch)
+		playtest_core_destroy(&core)
+	}
+	testing.expect_value(t, checked, 3)
+}
+
+@(test)
+test_pause_hook_view3d_names_and_numbers :: proc(t: ^testing.T) {
+	// 70 two-byte characters are cut to 64 whole ones; a stray byte and DEL are dropped.
+	testing.expect_value(t, len(playtest_clean_name(strings.repeat("\u00e9", 70, context.temp_allocator), context.temp_allocator)), 128)
+	testing.expect_value(t, playtest_clean_name("Wa\x7fll\xff_3\xe2\x82", context.temp_allocator), "Wall_3")
+	testing.expect_value(t, playtest_clean_name(strings.repeat("\x01", 100, context.temp_allocator), context.temp_allocator), "")
+	// A four-byte character at the limit stays whole.
+	x63 := strings.repeat("x", 63, context.temp_allocator)
+	testing.expect_value(t, playtest_clean_name(strings.concatenate({x63, "\U0001F426", "yy"}, context.temp_allocator), context.temp_allocator), strings.concatenate({x63, "\U0001F426"}, context.temp_allocator))
+
+	view := View3d {
+		camera_position = {-0.0004, 1.7, 1.0005},
+		camera_forward  = {0, 0, -1},
+		camera_up       = {0, 1, 0},
+		obstructed      = true,
+		obstructed_by   = "\t",
+	}
+	text, ok := playtest_encode_view3d(view, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expectf(t, strings.contains(text, `"position":[0,1.7,`), "no -0, 1.7 written short: %s", text)
+	testing.expect(t, !strings.contains(text, "obstructed_by"))
+	testing.expect(t, !strings.contains(text, "player") && !strings.contains(text, "world"))
+	testing.expect(t, strings.contains(text, `"game_paused":false`))
+	// Exactly the limit is still a view.
+	view.camera_position = {1000000, -1000000, 0}
+	_, ok = playtest_encode_view3d(view, context.temp_allocator)
+	testing.expect(t, ok)
+	view.camera_up = {0, 0.0000009, 0}
+	_, ok = playtest_encode_view3d(view, context.temp_allocator)
+	testing.expect(t, !ok)
+	testing.expect_value(t, playtest_round3(-0.0004), 0)
+	testing.expect_value(t, playtest_round3(2.0005), 2.001)
+	testing.expect_value(t, playtest_round3(-2.0005), -2.001)
+}
+
+@(test)
+test_pause_hook_view3d_public_api :: proc(t: ^testing.T) {
+	control := "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	off := playtest_control_from_values(control, "pt_x", "run_1", "desktop", true)
+	defer destroy_playtest_control(off)
+	src := View_Source{kind = "view"}
+	set_playtest_view_provider(off, view_source, &src)
+	testing.expect(t, off.core.view_provider != nil && off.core.view_data == &src)
+	set_playtest_view_provider(off, nil, &src)
+	testing.expect(t, off.core.view_provider == nil && off.core.view_data == nil)
+	playtest_tick(off, 16)
+	testing.expect(t, playtest_closed(off))
+}
+
 @(test)
 test_pause_hook_inactive_without_environment :: proc(t: ^testing.T) {
 	// The test process has no playtest variables.
@@ -655,6 +981,16 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 	testing.expect(t, pc.active)
 	e := Engine{scale = 1, allow = true, applied = make([dynamic]f64, context.temp_allocator)}
 	set_playtest_time_handler(pc, engine_apply, &e)
+	src := View_Source {
+		kind = "view",
+		view = View3d {
+			camera_position = {0, 1.7, 4},
+			camera_forward = {0, 0, -2},
+			camera_up = {0, 1, 0},
+			player = View3d_Player{name = "Player", position = {0, 0.9, 4}, velocity = {0, 0, -3.5}, grounded = true},
+		},
+	}
+	set_playtest_view_provider(pc, view_source, &src)
 
 	hello, got := wait_line(pc, &r)
 	testing.expect(t, got)
@@ -662,7 +998,8 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 	hp := obj(obj(parse(hello))["params"])
 	testing.expect_value(t, str(hp["pause_mode"]), "callback")
 	testing.expect_value(t, str(hp["run_id"]), "run_loop")
-	testing.expect_value(t, len(arr(hp["capabilities"])), 5)
+	testing.expect_value(t, len(arr(hp["capabilities"])), 6)
+	testing.expect(t, strings.contains(hello, `"state","view3d"]`))
 	gc := str(hp["game_challenge"])
 	rc := playtest_new_challenge(context.temp_allocator)
 	runner_send(
@@ -689,6 +1026,13 @@ test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
 	result := obj(obj(parse(advanced))["result"])
 	testing.expectf(t, num(result["advanced_ms"]) >= 100, "advance answered %s", advanced)
 	testing.expect_value(t, playtest_time_scale(pc), 0) // parked again
+
+	runner_send(&r, `{"jsonrpc":"2.0","id":3,"method":"state","params":{"view3d":true}}`)
+	state_line, _ := wait_line(pc, &r)
+	v3 := obj(obj(obj(parse(state_line))["result"])["view3d"])
+	testing.expectf(t, num(arr(obj(v3["camera"])["forward"])[2]) == -1 && str(obj(v3["player"])["name"]) == "Player", "state answered %s", state_line)
+	_, has_world := v3["world"]
+	testing.expect(t, !has_world)
 
 	// The runner goes away: the game gets its own clock back.
 	net.close(r.conn)

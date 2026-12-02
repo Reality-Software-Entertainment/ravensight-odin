@@ -845,6 +845,53 @@ for running {
   is a blocking call that answers at once; everything after it is
   non-blocking.
 
+### 3D view for the playtest
+
+The playtest runner can check a 3D game for the player stuck on geometry or
+falling out of the world, the camera inside a wall or upside down, and moves
+that go nowhere. It needs your game's own numbers, so this is opt in: register
+a view provider next to the time handler, before the first `playtest_tick`.
+
+```odin
+on_view :: proc(view: ^ravensight.View3d, user_data: rawptr) -> bool {
+	game := (^Game)(user_data)
+	if !game.has_camera {
+		return false // no 3D view right now
+	}
+	view.camera_position = game.camera.position
+	view.camera_forward = game.camera.forward // any length, sent as unit
+	view.camera_up = game.camera.up
+	view.obstructed = camera_inside_geometry(game) // solid within the near plane
+	view.obstructed_by = "Wall_03" // optional
+	view.player = ravensight.View3d_Player {
+		name         = "Player",
+		position     = game.player.position,
+		velocity     = game.player.velocity,
+		grounded     = game.player.on_floor,
+		against_wall = false,
+	}
+	view.world = ravensight.View3d_World{min = {-30, -1, -30}, max = {30, 12, 30}} // optional level bounds
+	view.game_paused = game.pause_menu_open // your own pause, not the runner's
+	return true
+}
+ravensight.set_playtest_view_provider(pc, on_view, &game)
+```
+
+* Metres, with Y up. `player` and `world` are optional (leave them `nil`);
+  without `world` there is no "fell out of the world" check.
+* The runner asks only when the hello offered the view: a provider was
+  registered when the game connected and a time handler was registered too
+  (a game the runner cannot pause offers nothing). Pass `nil` to switch the
+  view off.
+* Only the local runner that launched the game reads it, over the same
+  loopback channel. Nothing is sent to Ravensight, and nothing is read on its
+  own: the provider runs on the game thread inside `playtest_tick`, only when
+  the runner asks.
+* The SDK checks what you fill in: a view with a number that is not finite
+  or is above 1,000,000 in size, or a direction shorter than 0.000001, is
+  sent as no view. Numbers are rounded to 3 decimals, names lose control
+  characters and are cut to 64 characters. Returning false answers no view.
+
 ## Joining a session from a game server
 
 `session_token(client)` returns the current session token, or `""` until a

@@ -7,6 +7,13 @@ may break the API.
 
 ### Added
 
+- An opt-in 3D view for the playtest: `set_playtest_view_provider` with
+  `View3d` (camera, optional player and level bounds, in metres with Y up).
+  With a provider and a time handler the hello offers `view3d`, and a
+  `state` request with `view3d: true` answers the checked, rounded view, or
+  `null` when there is none or the provider returns false. Read only by the
+  local runner; nothing is sent to Ravensight. Checked against the `view3d`
+  section of `pause-hook-vectors.json`.
 - The playtest pause hook (`create_playtest_control`,
   `set_playtest_time_handler`, `playtest_tick`, `playtest_time_scale`,
   `destroy_playtest_control`). During a playtest run it lets the runner

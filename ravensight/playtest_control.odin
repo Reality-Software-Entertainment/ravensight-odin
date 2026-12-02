@@ -54,6 +54,41 @@ PLAYTEST_GUARD_EXTRA_MS :: 5000.0
 // error and nothing changes).
 Playtest_Time_Handler :: #type proc(scale: f64, user_data: rawptr) -> bool
 
+// The tracked player body in a View3d.
+View3d_Player :: struct {
+	name:         string, // control characters dropped, cut to 64 characters; empty is sent as "player"
+	position:     [3]f64,
+	velocity:     [3]f64, // metres per second
+	grounded:     bool, // it stands on a floor
+	against_wall: bool, // a wall blocked it since the previous read (false when you cannot tell)
+}
+
+// The axis aligned bounds of the level's static solid geometry.
+View3d_World :: struct {
+	min: [3]f64,
+	max: [3]f64,
+}
+
+// The game's 3D view for the playtest runner's 3D checks (contract section
+// 9). Metres, Y up, the engine's own handedness. Read only by the local
+// runner that launched the game; nothing is sent to Ravensight.
+View3d :: struct {
+	camera_position: [3]f64, // the camera the player sees through
+	camera_forward:  [3]f64, // any length above 0.000001, sent as unit
+	camera_up:       [3]f64,
+	obstructed:      bool, // solid geometry within the camera's near plane distance
+	obstructed_by:   string, // what is in the way, when obstructed (optional)
+	player:          Maybe(View3d_Player), // nil when the game tracks no player body
+	world:           Maybe(View3d_World), // nil when the level's bounds are not known
+	game_paused:     bool, // the game's own pause (a pause menu), never the runner's
+}
+
+// The game's view provider: fills view (zeroed before each call) and
+// returns true, or returns false when there is no 3D view right now (no
+// camera, a loading screen) or it cannot be read. Strings it sets are only
+// read during the call.
+Playtest_View_Provider :: #type proc(view: ^View3d, user_data: rawptr) -> bool
+
 // --- Control string, activation, handshake -----------------------------------
 
 // True for exactly 64 lower case hex characters.
@@ -274,6 +309,10 @@ playtest_verify_runner_answer :: proc(m: json.Value, nonce, game_challenge: stri
 
 @(private = "file")
 write_number :: proc(b: ^strings.Builder, f: f64) {
+	if math.is_nan(f) || math.is_inf(f) {
+		strings.write_string(b, "null") // JSON has no NaN or infinity
+		return
+	}
 	if math.floor(f) == f && abs(f) < 9e15 {
 		strings.write_i64(b, i64(f))
 		return
@@ -348,6 +387,166 @@ write_value :: proc(b: ^strings.Builder, v: json.Value) {
 	}
 }
 
+// --- The 3D view (contract section 9) ------------------------------------------
+
+PLAYTEST_VIEW3D_MAX_BYTES :: 4096
+PLAYTEST_VIEW3D_MAX_NAME_CHARS :: 64
+PLAYTEST_VIEW3D_MAX_ABS :: 1000000.0
+PLAYTEST_VIEW3D_MIN_DIRECTION :: 0.000001
+PLAYTEST_VIEW3D_DECIMALS :: 3
+
+// Rounded to 3 decimals, half away from zero, never -0.
+playtest_round3 :: proc(v: f64) -> f64 {
+	r := math.round(v * 1000) / 1000
+	return r == 0 ? 0 : r
+}
+
+// A name without control characters (below U+0020, and U+007F), cut to 64
+// code points. UTF-8 in and out: a sequence is never split, and a byte that
+// is not part of a well formed sequence is dropped.
+playtest_clean_name :: proc(s: string, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	count := 0
+	i := 0
+	for i < len(s) && count < PLAYTEST_VIEW3D_MAX_NAME_CHARS {
+		c := s[i]
+		n := 0
+		switch {
+		case c < 0x80:
+			n = 1
+		case c >> 5 == 0x6:
+			n = 2
+		case c >> 4 == 0xE:
+			n = 3
+		case c >> 3 == 0x1E:
+			n = 4
+		}
+		whole := n > 0 && i + n <= len(s)
+		for k := 1; whole && k < n; k += 1 {
+			whole = s[i + k] >> 6 == 0x2
+		}
+		if !whole {
+			i += 1
+			continue
+		}
+		if !(n == 1 && (c < 0x20 || c == 0x7f)) {
+			strings.write_string(&b, s[i:i + n])
+			count += 1
+		}
+		i += n
+	}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+view3d_vec_ok :: proc(v: [3]f64) -> bool {
+	for n in v {
+		if math.is_nan(n) || math.is_inf(n) || abs(n) > PLAYTEST_VIEW3D_MAX_ABS {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+view3d_round :: proc(v: [3]f64) -> [3]f64 {
+	return {playtest_round3(v[0]), playtest_round3(v[1]), playtest_round3(v[2])}
+}
+
+// A unit direction, rounded; false when it is shorter than 0.000001.
+@(private = "file")
+view3d_unit :: proc(v: [3]f64) -> ([3]f64, bool) {
+	l := math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+	if !(l >= PLAYTEST_VIEW3D_MIN_DIRECTION) {
+		return {}, false
+	}
+	return view3d_round(v / l), true
+}
+
+@(private = "file")
+write_vec3 :: proc(b: ^strings.Builder, v: [3]f64) {
+	strings.write_byte(b, '[')
+	for n, i in v {
+		if i > 0 {
+			strings.write_byte(b, ',')
+		}
+		write_number(b, n)
+	}
+	strings.write_byte(b, ']')
+}
+
+// The view3d object the SDK answers (vectors view3d.encode) as JSON text,
+// or ok = false for no view (JSON null).
+playtest_encode_view3d :: proc(view: View3d, allocator := context.allocator) -> (text: string, ok: bool) {
+	if !view3d_vec_ok(view.camera_position) || !view3d_vec_ok(view.camera_forward) || !view3d_vec_ok(view.camera_up) {
+		return "", false
+	}
+	forward, forward_ok := view3d_unit(view.camera_forward)
+	up, up_ok := view3d_unit(view.camera_up)
+	if !forward_ok || !up_ok {
+		return "", false
+	}
+	player, has_player := view.player.?
+	if has_player && (!view3d_vec_ok(player.position) || !view3d_vec_ok(player.velocity)) {
+		return "", false
+	}
+	world, has_world := view.world.?
+	if has_world && (!view3d_vec_ok(world.min) || !view3d_vec_ok(world.max)) {
+		return "", false
+	}
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, `{"camera":{"position":`)
+	write_vec3(&b, view3d_round(view.camera_position))
+	strings.write_string(&b, `,"forward":`)
+	write_vec3(&b, forward)
+	strings.write_string(&b, `,"up":`)
+	write_vec3(&b, up)
+	strings.write_string(&b, `,"obstructed":`)
+	strings.write_string(&b, view.obstructed ? "true" : "false")
+	if view.obstructed {
+		by := playtest_clean_name(view.obstructed_by, allocator)
+		defer delete(by, allocator)
+		if len(by) > 0 {
+			strings.write_string(&b, `,"obstructed_by":`)
+			write_escaped(&b, by)
+		}
+	}
+	strings.write_byte(&b, '}')
+	if has_player {
+		name := playtest_clean_name(player.name, allocator)
+		defer delete(name, allocator)
+		strings.write_string(&b, `,"player":{"name":`)
+		write_escaped(&b, len(name) > 0 ? name : "player")
+		strings.write_string(&b, `,"position":`)
+		write_vec3(&b, view3d_round(player.position))
+		strings.write_string(&b, `,"velocity":`)
+		write_vec3(&b, view3d_round(player.velocity))
+		strings.write_string(&b, `,"grounded":`)
+		strings.write_string(&b, player.grounded ? "true" : "false")
+		strings.write_string(&b, `,"against_wall":`)
+		strings.write_string(&b, player.against_wall ? "true" : "false")
+		strings.write_byte(&b, '}')
+	}
+	if has_world {
+		lo, hi := view3d_round(world.min), view3d_round(world.max)
+		if lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2] {
+			strings.write_string(&b, `,"world":{"min":`)
+			write_vec3(&b, lo)
+			strings.write_string(&b, `,"max":`)
+			write_vec3(&b, hi)
+			strings.write_byte(&b, '}')
+		}
+	}
+	strings.write_string(&b, `,"game_paused":`)
+	strings.write_string(&b, view.game_paused ? "true" : "false")
+	strings.write_byte(&b, '}')
+	if strings.builder_len(b) > PLAYTEST_VIEW3D_MAX_BYTES {
+		strings.builder_destroy(&b)
+		return "", false
+	}
+	return strings.to_string(b), true
+}
+
 // --- The time core --------------------------------------------------------------
 
 @(private = "file")
@@ -376,6 +575,10 @@ Playtest_Core :: struct {
 	timeout_ms:  i64,
 	advancing:   bool,
 	adv:         Playtest_Advance,
+	// The game's 3D view for state with view3d true (contract section 9);
+	// nil when the game offers none.
+	view_provider: Playtest_View_Provider,
+	view_data:     rawptr,
 }
 
 playtest_core_init :: proc(c: ^Playtest_Core, initial_scale := 1.0, apply: Playtest_Time_Handler = nil, apply_data: rawptr = nil, allocator := context.allocator) {
@@ -570,10 +773,41 @@ playtest_core_handle :: proc(c: ^Playtest_Core, request: json.Value, allocator :
 		c.adv = Playtest_Advance{id, f64(ms), t, c.clock_ms, c.real_now, f64(ms) / c.scale + PLAYTEST_GUARD_EXTRA_MS}
 		return "", true
 	case "state":
+		want := false
+		if wv, has_want := get(params, "view3d"); has_want {
+			wb, is_bool := wv.(json.Boolean)
+			if !is_bool {
+				return answer_error(id_value, -32602, "view3d must be true or false", allocator), false
+			}
+			want = bool(wb)
+		}
 		if c.paused && c.watchdog_at >= 0 {
 			arm(c, c.timeout_ms)
 		}
-		return answer_ok(c, id, allocator), false
+		if !want || c.view_provider == nil {
+			return answer_ok(c, id, allocator), false
+		}
+		// A provider that fails, or a view that does not encode, answers null.
+		view: View3d
+		encoded := "null"
+		owned := false
+		if c.view_provider(&view, c.view_data) {
+			if text, ok := playtest_encode_view3d(view, allocator); ok {
+				encoded, owned = text, true
+			}
+		}
+		defer if owned {
+			delete(encoded, allocator)
+		}
+		b := strings.builder_make(allocator)
+		strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+		strings.write_i64(&b, id)
+		strings.write_string(&b, `,"result":{`)
+		write_state(&b, c)
+		strings.write_string(&b, `,"view3d":`)
+		strings.write_string(&b, encoded)
+		strings.write_string(&b, "}}")
+		return strings.to_string(b), false
 	}
 	return answer_error(id_value, -32601, "unknown method", allocator), false
 }
@@ -650,17 +884,20 @@ Playtest_Hello_Mode :: struct {
 	pause_mode:    string, // "engine", "callback" or "none"
 	unscaled_time: string, // "keeps_running", "stops" or "unknown"
 	capable:       bool, // true: the five capabilities, false: []
+	offer_view3d:  bool, // true: "view3d" after "state" (contract section 9)
 }
 
 // pause_mode, unscaled_time and capabilities for the hello (contract
 // section 3, vectors hello_modes.cases). Odin has no engine clock
 // (engine_clock false): without a handler the hello says "none", "unknown"
 // and [] whatever the game declared.
-playtest_hello_mode :: proc(engine_clock, handler, unscaled_time_stops: bool) -> Playtest_Hello_Mode {
+// A "none" hello lists nothing, so it never offers the 3D view (vectors
+// view3d.hello).
+playtest_hello_mode :: proc(engine_clock, handler, unscaled_time_stops: bool, view_provider := false) -> Playtest_Hello_Mode {
 	if !engine_clock && !handler {
-		return {"none", "unknown", false}
+		return {"none", "unknown", false, false}
 	}
-	return {handler ? "callback" : "engine", handler && unscaled_time_stops ? "stops" : "keeps_running", true}
+	return {handler ? "callback" : "engine", handler && unscaled_time_stops ? "stops" : "keeps_running", true, view_provider}
 }
 
 // --- The line protocol (no sockets) --------------------------------------------
@@ -720,7 +957,8 @@ channel_send :: proc(ch: ^Playtest_Channel, line: string) {
 }
 
 // Step 1, once connected. capable: the game registered a time handler.
-playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engine, pause_mode, unscaled_time: string, capable: bool) {
+// offer_view3d: it registered a view provider too.
+playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engine, pause_mode, unscaled_time: string, capable: bool, offer_view3d := false) {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"jsonrpc":"2.0","id":0,"method":"hello","params":{"protocol":1,"game_challenge":`)
 	write_escaped(&b, ch.game_challenge)
@@ -733,7 +971,13 @@ playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engi
 	strings.write_string(&b, `,"engine":`)
 	write_escaped(&b, engine)
 	strings.write_string(&b, `,"capabilities":`)
-	strings.write_string(&b, capable ? `["pause","resume","time_scale","advance","state"]` : "[]")
+	if !capable {
+		strings.write_string(&b, "[]")
+	} else if offer_view3d {
+		strings.write_string(&b, `["pause","resume","time_scale","advance","state","view3d"]`)
+	} else {
+		strings.write_string(&b, `["pause","resume","time_scale","advance","state"]`)
+	}
 	strings.write_string(&b, `,"pause_mode":`)
 	write_escaped(&b, pause_mode)
 	strings.write_string(&b, `,"unscaled_time":`)
@@ -929,6 +1173,17 @@ set_playtest_time_handler :: proc(pc: ^Playtest_Control, handler: Playtest_Time_
 	pc.unscaled_time_stops = unscaled_time_stops
 }
 
+// Opts in to the runner's 3D checks (contract section 9). provider fills
+// the current view and returns true, or returns false when there is none
+// right now. Called on the game thread from playtest_tick, only when the
+// runner asks for the view. Register it before the first playtest_tick,
+// with a time handler: a game the runner cannot pause offers no view. A nil
+// provider switches the view off.
+set_playtest_view_provider :: proc(pc: ^Playtest_Control, provider: Playtest_View_Provider, user_data: rawptr = nil) {
+	pc.core.view_provider = provider
+	pc.core.view_data = provider == nil ? nil : user_data
+}
+
 // The scale the game should run at this frame: 0 paused, else the running
 // scale (1 unless the runner asked for slow motion).
 playtest_time_scale :: proc(pc: ^Playtest_Control) -> f64 {
@@ -970,8 +1225,9 @@ on_connected :: proc(pc: ^Playtest_Control) {
 	pc.connecting = false
 	pc.connected = true
 	// Odin has no engine clock: "callback" with a handler, else "none".
-	mode := playtest_hello_mode(false, pc.handler != nil, pc.unscaled_time_stops)
-	playtest_channel_say_hello(&pc.channel, "odin", VERSION, pc.engine, mode.pause_mode, mode.unscaled_time, mode.capable)
+	// The 3D view is offered only with a provider registered now, and never by a "none" hello.
+	mode := playtest_hello_mode(false, pc.handler != nil, pc.unscaled_time_stops, pc.core.view_provider != nil)
+	playtest_channel_say_hello(&pc.channel, "odin", VERSION, pc.engine, mode.pause_mode, mode.unscaled_time, mode.capable, mode.offer_view3d)
 }
 
 @(private = "file")
