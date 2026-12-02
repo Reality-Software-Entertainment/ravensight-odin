@@ -3,6 +3,23 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
+## [Unreleased]
+
+### Added
+
+- The playtest pause hook (`create_playtest_control`,
+  `set_playtest_time_handler`, `playtest_tick`, `playtest_time_scale`,
+  `destroy_playtest_control`). During a playtest run it lets the runner
+  pause, slow down or step the game's clock between the playtester's
+  decisions. Odin has no engine clock, so the game registers a handler and
+  applies the scale it is given; a game without a handler advertises no
+  capabilities and is played in real time as before. Off unless the
+  runner's three playtest variables are set, desktop only, loopback only,
+  mutual HMAC-SHA256 handshake (the launch secret never crosses the
+  socket), and every pause times out and resumes on its own. Checked
+  against the shared `pause-hook-vectors.json` and over a real loopback
+  socket.
+
 ## [0.8.0] - 2026-11-29
 
 Sampled positions for Level heatmaps.

@@ -1,0 +1,1039 @@
+// playtest_control.odin - the playtest pause hook: lets the Ravensight
+// playtest runner freeze, slow down or step the game's clock between the
+// playtester's decisions. Contract: docs/playtest/PAUSE_HOOK_CONTRACT.md in
+// the platform repository; vectors in testdata/pause-hook-vectors.json.
+//
+// Odin has no engine clock this package could stop, so it pauses nothing by
+// itself. It answers the runner and hands the game the scale to run at
+// (playtest_time_scale: 0 paused, 0 < s <= 1 slowed or normal). A game that
+// registers a handler with set_playtest_time_handler says so in its hello
+// and is paused between decisions; a game without one advertises no
+// capabilities and is played in real time exactly as before.
+//
+// Off unless the runner launched the game: it starts only when
+// RAVENSIGHT_PLAYTEST_CONTROL, RAVENSIGHT_PLAYTEST_TOKEN and
+// RAVENSIGHT_PLAYTEST_RUN_ID are all set (read once, at create) on Windows,
+// macOS or Linux. It needs no ingest key and never talks to the Ravensight
+// API. The nonce in the control string is the handshake key: kept in
+// memory, never sent, never logged, never written anywhere.
+//
+// The rules (control string, handshake, time core, line protocol) are the
+// same as the Unreal plugin's and the C++ SDK's engine free core; the socket
+// is non-blocking and polled from playtest_tick.
+
+package ravensight
+
+import "base:runtime"
+import "core:crypto"
+import "core:crypto/hash"
+import "core:crypto/hmac"
+import "core:encoding/json"
+import "core:math"
+import "core:net"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+import "core:unicode/utf8"
+
+ENV_PLAYTEST_CONTROL :: "RAVENSIGHT_PLAYTEST_CONTROL"
+
+PLAYTEST_PROTOCOL :: 1
+PLAYTEST_MAX_LINE_BYTES :: 65536
+PLAYTEST_CONNECT_ATTEMPTS :: 40
+PLAYTEST_CONNECT_INTERVAL_MS :: 250
+PLAYTEST_TIMEOUT_DEFAULT :: 30000
+PLAYTEST_TIMEOUT_MIN :: 1000
+PLAYTEST_TIMEOUT_MAX :: 300000
+PLAYTEST_ADVANCE_MIN :: 1
+PLAYTEST_ADVANCE_MAX :: 10000
+PLAYTEST_GUARD_EXTRA_MS :: 5000.0
+
+// The game's handler: called with the scale to run at (0 paused) each time
+// it changes. Return true once applied, false to refuse (the runner gets an
+// error and nothing changes).
+Playtest_Time_Handler :: #type proc(scale: f64, user_data: rawptr) -> bool
+
+// --- Control string, activation, handshake -----------------------------------
+
+// True for exactly 64 lower case hex characters.
+playtest_is_hex64 :: proc(s: string) -> bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// Exactly tcp://127.0.0.1:<1..65535, no leading zero>/<64 lower case hex>.
+// The nonce is a slice of value.
+playtest_parse_control :: proc(value: string) -> (port: int, nonce: string, ok: bool) {
+	PREFIX :: "tcp://127.0.0.1:"
+	if !strings.has_prefix(value, PREFIX) {
+		return
+	}
+	rest := value[len(PREFIX):]
+	slash := strings.index_byte(rest, '/')
+	if slash < 1 || slash > 5 || rest[0] == '0' {
+		return
+	}
+	n := 0
+	for i in 0 ..< slash {
+		c := rest[i]
+		if c < '0' || c > '9' {
+			return
+		}
+		n = n * 10 + int(c - '0')
+	}
+	if n < 1 || n > 65535 {
+		return
+	}
+	hex := rest[slash + 1:]
+	if !playtest_is_hex64(hex) {
+		return
+	}
+	return n, hex, true
+}
+
+// Whether the hook starts: a valid control string, a token and a run id, a
+// desktop platform, and not switched off by the game.
+playtest_should_activate :: proc(control, token, run_id, platform: string, switched_off: bool) -> bool {
+	if switched_off || platform != "desktop" {
+		return false
+	}
+	if len(token) == 0 || len(run_id) == 0 {
+		return false
+	}
+	_, _, ok := playtest_parse_control(control)
+	return ok
+}
+
+// "desktop" on Windows, macOS and Linux, else "other".
+playtest_platform :: proc() -> string {
+	when ODIN_OS == .Windows || ODIN_OS == .Linux {
+		return "desktop"
+	} else when ODIN_OS == .Darwin {
+		when ODIN_PLATFORM_SUBTARGET == .Default {
+			return "desktop"
+		} else {
+			return "other"
+		}
+	} else {
+		return "other"
+	}
+}
+
+@(private = "file")
+hex_value :: proc(c: u8) -> u8 {
+	switch c {
+	case '0' ..= '9':
+		return c - '0'
+	case 'a' ..= 'f':
+		return c - 'a' + 10
+	}
+	return 0
+}
+
+@(private = "file")
+HEX_DIGITS := "0123456789abcdef"
+
+// proof(label, challenge): HMAC-SHA256 keyed with the nonce's 32 bytes over
+// "label|challenge", as 64 lower case hex characters.
+playtest_proof :: proc(nonce_hex, label, challenge: string, allocator := context.allocator) -> string {
+	key: [32]u8
+	for i in 0 ..< min(32, len(nonce_hex) / 2) {
+		key[i] = hex_value(nonce_hex[2 * i]) << 4 | hex_value(nonce_hex[2 * i + 1])
+	}
+	message := strings.concatenate({label, "|", challenge}, context.temp_allocator)
+	digest: [32]u8
+	hmac.sum(hash.Algorithm.SHA256, digest[:], transmute([]u8)message, key[:])
+	out := make([]u8, 64, allocator)
+	for b, i in digest {
+		out[2 * i] = HEX_DIGITS[b >> 4]
+		out[2 * i + 1] = HEX_DIGITS[b & 0xF]
+	}
+	crypto.zero_explicit(&key, size_of(key))
+	return string(out)
+}
+
+// Constant time comparison of two well formed hex strings (shape first).
+playtest_same_hex :: proc(a, b: string) -> bool {
+	if !playtest_is_hex64(a) || !playtest_is_hex64(b) || len(a) != len(b) {
+		return false
+	}
+	return crypto.compare_constant_time(transmute([]u8)a, transmute([]u8)b) == 1
+}
+
+// A fresh challenge: 32 bytes from the system's cryptographic generator.
+playtest_new_challenge :: proc(allocator := context.allocator) -> string {
+	raw: [32]u8
+	crypto.rand_bytes(raw[:])
+	out := make([]u8, 64, allocator)
+	for b, i in raw {
+		out[2 * i] = HEX_DIGITS[b >> 4]
+		out[2 * i + 1] = HEX_DIGITS[b & 0xF]
+	}
+	return string(out)
+}
+
+// One line as strict JSON: valid UTF-8, nothing after the value.
+playtest_parse_line :: proc(line: string, allocator := context.allocator) -> (value: json.Value, ok: bool) {
+	if !utf8.valid_string(line) {
+		return
+	}
+	p := json.make_parser_from_string(line, .JSON, false, allocator)
+	v, err := json.parse_value(&p)
+	if err != nil || p.curr_token.kind != .EOF {
+		json.destroy_value(v, allocator)
+		return
+	}
+	return v, true
+}
+
+@(private = "file")
+get :: proc(v: json.Value, key: string) -> (json.Value, bool) {
+	obj, is_obj := v.(json.Object)
+	if !is_obj {
+		return nil, false
+	}
+	return obj[key]
+}
+
+@(private = "file")
+get_string :: proc(v: json.Value, key: string) -> (string, bool) {
+	x, has := get(v, key)
+	if !has {
+		return "", false
+	}
+	s, is_string := x.(json.String)
+	return string(s), is_string
+}
+
+// An integral JSON number (an integral float counts), else false.
+playtest_int_of :: proc(v: json.Value) -> (i64, bool) {
+	#partial switch x in v {
+	case json.Float:
+		f := f64(x)
+		if math.is_nan(f) || math.is_inf(f) || math.floor(f) != f || abs(f) > 9e15 {
+			return 0, false
+		}
+		return i64(f), true
+	case json.Integer:
+		return i64(x), true
+	}
+	return 0, false
+}
+
+// Step 3: the game's check of the runner's answer to its hello. The
+// game_proof to send, or false to close and resume.
+playtest_verify_runner_answer :: proc(m: json.Value, nonce, game_challenge: string, allocator := context.allocator) -> (game_proof: string, ok: bool) {
+	if _, is_obj := m.(json.Object); !is_obj {
+		return
+	}
+	if v, has := get_string(m, "jsonrpc"); !has || v != "2.0" {
+		return
+	}
+	if _, has := get(m, "method"); has {
+		return
+	}
+	id_value, has_id := get(m, "id")
+	id, int_id := playtest_int_of(id_value)
+	if !has_id || !int_id || id != 0 {
+		return
+	}
+	r, has_result := get(m, "result")
+	if _, is_obj := r.(json.Object); !has_result || !is_obj {
+		return
+	}
+	pv, _ := get(r, "protocol")
+	protocol, int_protocol := playtest_int_of(pv)
+	if !int_protocol || protocol != PLAYTEST_PROTOCOL {
+		return
+	}
+	runner_proof, _ := get_string(r, "runner_proof")
+	expected := playtest_proof(nonce, "runner", game_challenge, context.temp_allocator)
+	if !playtest_same_hex(runner_proof, expected) {
+		return
+	}
+	runner_challenge, _ := get_string(r, "runner_challenge")
+	if !playtest_is_hex64(runner_challenge) || runner_challenge == game_challenge {
+		return
+	}
+	return playtest_proof(nonce, "game", runner_challenge, allocator), true
+}
+
+// --- JSON writing -------------------------------------------------------------
+
+@(private = "file")
+write_number :: proc(b: ^strings.Builder, f: f64) {
+	if math.floor(f) == f && abs(f) < 9e15 {
+		strings.write_i64(b, i64(f))
+		return
+	}
+	buf: [64]u8
+	text := strconv.write_float(buf[:], f, 'g', -1, 64)
+	// write_float signs positive numbers ("+0.25"), which JSON does not allow.
+	if len(text) > 0 && text[0] == '+' {
+		text = text[1:]
+	}
+	strings.write_string(b, text)
+}
+
+@(private = "file")
+write_escaped :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i in 0 ..< len(s) {
+		c := s[i]
+		switch {
+		case c == '"':
+			strings.write_string(b, `\"`)
+		case c == '\\':
+			strings.write_string(b, `\\`)
+		case c < 0x20:
+			strings.write_string(b, `\u00`)
+			strings.write_byte(b, HEX_DIGITS[c >> 4])
+			strings.write_byte(b, HEX_DIGITS[c & 0xF])
+		case:
+			strings.write_byte(b, c)
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+@(private = "file")
+write_value :: proc(b: ^strings.Builder, v: json.Value) {
+	switch x in v {
+	case json.Null:
+		strings.write_string(b, "null")
+	case json.Boolean:
+		strings.write_string(b, x ? "true" : "false")
+	case json.Integer:
+		strings.write_i64(b, i64(x))
+	case json.Float:
+		write_number(b, f64(x))
+	case json.String:
+		write_escaped(b, string(x))
+	case json.Array:
+		strings.write_byte(b, '[')
+		for item, i in x {
+			if i > 0 {
+				strings.write_byte(b, ',')
+			}
+			write_value(b, item)
+		}
+		strings.write_byte(b, ']')
+	case json.Object:
+		strings.write_byte(b, '{')
+		first := true
+		for k, item in x {
+			if !first {
+				strings.write_byte(b, ',')
+			}
+			first = false
+			write_escaped(b, k)
+			strings.write_byte(b, ':')
+			write_value(b, item)
+		}
+		strings.write_byte(b, '}')
+	case:
+		strings.write_string(b, "null")
+	}
+}
+
+// --- The time core --------------------------------------------------------------
+
+@(private = "file")
+Playtest_Advance :: struct {
+	id:          i64,
+	ms:          f64,
+	timeout:     i64,
+	start_clock: f64,
+	start_real:  f64,
+	guard:       f64,
+}
+
+// The engine neutral state machine. apply (when set) is asked before every
+// change of the scale the game runs at, and may refuse it.
+Playtest_Core :: struct {
+	paused:      bool,
+	scale:       f64,
+	initial:     f64,
+	clock_ms:    f64,
+	frames:      i64,
+	apply:       Playtest_Time_Handler,
+	apply_data:  rawptr,
+	out:         [dynamic]string,
+	real_now:    f64,
+	watchdog_at: f64,
+	timeout_ms:  i64,
+	advancing:   bool,
+	adv:         Playtest_Advance,
+}
+
+playtest_core_init :: proc(c: ^Playtest_Core, initial_scale := 1.0, apply: Playtest_Time_Handler = nil, apply_data: rawptr = nil, allocator := context.allocator) {
+	c^ = Playtest_Core {
+		scale       = initial_scale,
+		initial     = initial_scale,
+		apply       = apply,
+		apply_data  = apply_data,
+		out         = make([dynamic]string, allocator),
+		watchdog_at = -1,
+		timeout_ms  = PLAYTEST_TIMEOUT_DEFAULT,
+	}
+}
+
+playtest_core_destroy :: proc(c: ^Playtest_Core) {
+	for s in c.out {
+		delete(s, c.out.allocator)
+	}
+	delete(c.out)
+}
+
+playtest_core_engine_scale :: proc(c: ^Playtest_Core) -> f64 {
+	return c.paused ? 0 : c.scale
+}
+
+playtest_core_busy :: proc(c: ^Playtest_Core) -> bool {
+	return c.advancing
+}
+
+@(private = "file")
+write_state :: proc(b: ^strings.Builder, c: ^Playtest_Core) {
+	strings.write_string(b, `"paused":`)
+	strings.write_string(b, c.paused ? "true" : "false")
+	strings.write_string(b, `,"scale":`)
+	write_number(b, c.scale)
+	strings.write_string(b, `,"clock_ms":`)
+	write_number(b, c.clock_ms)
+	strings.write_string(b, `,"frame":`)
+	strings.write_i64(b, c.frames)
+}
+
+// The state as a JSON object.
+playtest_core_state :: proc(c: ^Playtest_Core, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_byte(&b, '{')
+	write_state(&b, c)
+	strings.write_byte(&b, '}')
+	return strings.to_string(b)
+}
+
+@(private = "file")
+answer_ok :: proc(c: ^Playtest_Core, id: i64, allocator: runtime.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+	strings.write_i64(&b, id)
+	strings.write_string(&b, `,"result":{`)
+	write_state(&b, c)
+	strings.write_string(&b, "}}")
+	return strings.to_string(b)
+}
+
+@(private = "file")
+answer_error :: proc(id: json.Value, code: int, message: string, allocator: runtime.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+	write_value(&b, id)
+	strings.write_string(&b, `,"error":{"code":`)
+	strings.write_int(&b, code)
+	strings.write_string(&b, `,"message":`)
+	write_escaped(&b, message)
+	strings.write_string(&b, "}}")
+	return strings.to_string(b)
+}
+
+@(private = "file")
+arm :: proc(c: ^Playtest_Core, t: i64) {
+	c.timeout_ms = t
+	c.watchdog_at = c.real_now + f64(t)
+}
+
+@(private = "file")
+move :: proc(c: ^Playtest_Core, paused: bool, scale: f64) -> bool {
+	target := paused ? 0 : scale
+	if c.apply != nil && abs(target - playtest_core_engine_scale(c)) > 1e-9 {
+		if !c.apply(target, c.apply_data) {
+			return false
+		}
+	}
+	c.paused = paused
+	c.scale = scale
+	return true
+}
+
+@(private = "file")
+timeout_param :: proc(params: json.Value) -> (t: i64, ok: bool) {
+	v, has := get(params, "timeout_ms")
+	if !has {
+		return PLAYTEST_TIMEOUT_DEFAULT, true
+	}
+	n, is_int := playtest_int_of(v)
+	if !is_int || n < PLAYTEST_TIMEOUT_MIN || n > PLAYTEST_TIMEOUT_MAX {
+		return 0, false
+	}
+	return n, true
+}
+
+// Handles one request. The answer (owned by the caller), or deferred = true
+// when it comes later from a frame (advance).
+playtest_core_handle :: proc(c: ^Playtest_Core, request: json.Value, allocator := context.allocator) -> (answer: string, deferred: bool) {
+	raw_id, has_id := get(request, "id")
+	id, int_id := playtest_int_of(raw_id)
+	method, has_method := get_string(request, "method")
+	if !int_id || !has_method {
+		return answer_error(has_id ? raw_id : nil, -32600, "invalid request", allocator), false
+	}
+	id_value := json.Value(json.Float(f64(id)))
+	params := json.Value(json.Object{})
+	if p, has_params := get(request, "params"); has_params {
+		if _, is_obj := p.(json.Object); !is_obj {
+			return answer_error(id_value, -32602, "params must be an object", allocator), false
+		}
+		params = p
+	}
+	switch method {
+	case "pause":
+		t, ok := timeout_param(params)
+		if !ok {
+			return answer_error(id_value, -32602, "timeout_ms out of range", allocator), false
+		}
+		if !move(c, true, c.scale) {
+			return answer_error(id_value, -32000, "the game refused to pause", allocator), false
+		}
+		arm(c, t)
+		return answer_ok(c, id, allocator), false
+	case "resume":
+		if !move(c, false, c.scale) {
+			return answer_error(id_value, -32000, "the game refused to resume", allocator), false
+		}
+		c.watchdog_at = -1
+		return answer_ok(c, id, allocator), false
+	case "time_scale":
+		sv, _ := get(params, "scale")
+		s: f64
+		is_num := false
+		#partial switch x in sv {
+		case json.Float:
+			s, is_num = f64(x), true
+		case json.Integer:
+			s, is_num = f64(x), true
+		}
+		if !is_num || !(s > 0) || s > 1 {
+			return answer_error(id_value, -32602, "scale must be above 0 and at most 1", allocator), false
+		}
+		if !move(c, c.paused, s) {
+			return answer_error(id_value, -32000, "the game refused the scale", allocator), false
+		}
+		return answer_ok(c, id, allocator), false
+	case "advance":
+		mv, _ := get(params, "ms")
+		ms, int_ms := playtest_int_of(mv)
+		if !int_ms || ms < PLAYTEST_ADVANCE_MIN || ms > PLAYTEST_ADVANCE_MAX {
+			return answer_error(id_value, -32602, "ms out of range", allocator), false
+		}
+		t, ok := timeout_param(params)
+		if !ok {
+			return answer_error(id_value, -32602, "timeout_ms out of range", allocator), false
+		}
+		if !move(c, false, c.scale) {
+			return answer_error(id_value, -32000, "the game refused to run", allocator), false
+		}
+		c.watchdog_at = -1
+		c.advancing = true
+		c.adv = Playtest_Advance{id, f64(ms), t, c.clock_ms, c.real_now, f64(ms) / c.scale + PLAYTEST_GUARD_EXTRA_MS}
+		return "", true
+	case "state":
+		if c.paused && c.watchdog_at >= 0 {
+			arm(c, c.timeout_ms)
+		}
+		return answer_ok(c, id, allocator), false
+	}
+	return answer_error(id_value, -32601, "unknown method", allocator), false
+}
+
+@(private = "file")
+finish_advance :: proc(c: ^Playtest_Core, cut_short: bool) {
+	done := c.adv
+	c.advancing = false
+	move(c, true, c.scale)
+	arm(c, done.timeout)
+	b := strings.builder_make(c.out.allocator)
+	strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
+	strings.write_i64(&b, done.id)
+	strings.write_string(&b, `,"result":{`)
+	write_state(&b, c)
+	strings.write_string(&b, `,"advanced_ms":`)
+	write_number(&b, c.clock_ms - done.start_clock)
+	if cut_short {
+		strings.write_string(&b, `,"cut_short":true`)
+	}
+	strings.write_string(&b, "}}")
+	append(&c.out, strings.to_string(b))
+}
+
+// One frame: real ms, and the game ms the frame ran when the game knows it
+// (negative: real ms times the running scale, 0 while paused).
+playtest_core_frame :: proc(c: ^Playtest_Core, real_ms: f64, scaled_ms: f64 = -1) {
+	c.real_now += real_ms
+	c.frames += 1
+	if scaled_ms >= 0 {
+		c.clock_ms += scaled_ms
+	} else if !c.paused {
+		c.clock_ms += real_ms * c.scale
+	}
+	if c.advancing {
+		if c.clock_ms - c.adv.start_clock >= c.adv.ms {
+			finish_advance(c, false)
+		} else if c.real_now - c.adv.start_real >= c.adv.guard {
+			finish_advance(c, true)
+		}
+	} else if c.paused && c.watchdog_at >= 0 && c.real_now >= c.watchdog_at {
+		move(c, false, c.scale)
+		c.watchdog_at = -1
+		b := strings.builder_make(c.out.allocator)
+		strings.write_string(&b, `{"jsonrpc":"2.0","method":"auto_resumed","params":{"reason":"timeout","clock_ms":`)
+		write_number(&b, c.clock_ms)
+		strings.write_string(&b, "}}")
+		append(&c.out, strings.to_string(b))
+	}
+}
+
+// The lines waiting to be sent (answers to an advance, auto_resumed); the
+// caller owns them and the core forgets them.
+playtest_core_take :: proc(c: ^Playtest_Core, allocator := context.allocator) -> []string {
+	taken := make([]string, len(c.out), allocator)
+	copy(taken, c.out[:])
+	clear(&c.out)
+	return taken
+}
+
+// The runner is gone: the game's own clock comes back.
+playtest_core_disconnect :: proc(c: ^Playtest_Core) {
+	c.advancing = false
+	c.watchdog_at = -1
+	if !move(c, false, c.initial) {
+		c.paused = false
+		c.scale = c.initial
+	}
+}
+
+// --- The line protocol (no sockets) --------------------------------------------
+
+// Feed it the runner's bytes with playtest_channel_receive and call
+// playtest_channel_tick every frame; send gets each line to write. closed
+// becomes true when the channel must close (the socket is then dropped).
+Playtest_Channel :: struct {
+	core:           ^Playtest_Core,
+	authenticated:  bool,
+	closed:         bool,
+	nonce:          string,
+	run_id:         string,
+	game_challenge: string,
+	buffer:         [dynamic]u8,
+	queue:          [dynamic]json.Value,
+	send:           proc(line: string, user_data: rawptr),
+	send_data:      rawptr,
+	allocator:      runtime.Allocator,
+}
+
+playtest_channel_init :: proc(ch: ^Playtest_Channel, nonce, run_id, game_challenge: string, core: ^Playtest_Core, send: proc(line: string, user_data: rawptr), send_data: rawptr = nil, allocator := context.allocator) {
+	ch^ = Playtest_Channel {
+		core           = core,
+		nonce          = strings.clone(nonce, allocator),
+		run_id         = strings.clone(run_id, allocator),
+		game_challenge = strings.clone(game_challenge, allocator),
+		buffer         = make([dynamic]u8, allocator),
+		queue          = make([dynamic]json.Value, allocator),
+		send           = send,
+		send_data      = send_data,
+		allocator      = allocator,
+	}
+}
+
+playtest_channel_destroy :: proc(ch: ^Playtest_Channel) {
+	crypto.zero_explicit(raw_data(ch.nonce), len(ch.nonce))
+	delete(ch.nonce, ch.allocator)
+	delete(ch.run_id, ch.allocator)
+	delete(ch.game_challenge, ch.allocator)
+	delete(ch.buffer)
+	for v in ch.queue {
+		json.destroy_value(v, ch.allocator)
+	}
+	delete(ch.queue)
+}
+
+@(private = "file")
+channel_send :: proc(ch: ^Playtest_Channel, line: string) {
+	if ch.closed {
+		return
+	}
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, line)
+	strings.write_byte(&b, '\n')
+	ch.send(strings.to_string(b), ch.send_data)
+}
+
+// Step 1, once connected. capable: the game registered a time handler.
+playtest_channel_say_hello :: proc(ch: ^Playtest_Channel, sdk, sdk_version, engine, pause_mode, unscaled_time: string, capable: bool) {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"jsonrpc":"2.0","id":0,"method":"hello","params":{"protocol":1,"game_challenge":`)
+	write_escaped(&b, ch.game_challenge)
+	strings.write_string(&b, `,"run_id":`)
+	write_escaped(&b, ch.run_id)
+	strings.write_string(&b, `,"sdk":`)
+	write_escaped(&b, sdk)
+	strings.write_string(&b, `,"sdk_version":`)
+	write_escaped(&b, sdk_version)
+	strings.write_string(&b, `,"engine":`)
+	write_escaped(&b, engine)
+	strings.write_string(&b, `,"capabilities":`)
+	strings.write_string(&b, capable ? `["pause","resume","time_scale","advance","state"]` : "[]")
+	strings.write_string(&b, `,"pause_mode":`)
+	write_escaped(&b, pause_mode)
+	strings.write_string(&b, `,"unscaled_time":`)
+	write_escaped(&b, unscaled_time)
+	strings.write_string(&b, `,"clock_ms":`)
+	write_number(&b, ch.core.clock_ms)
+	strings.write_string(&b, `,"frame":`)
+	strings.write_i64(&b, ch.core.frames)
+	strings.write_string(&b, "}}")
+	channel_send(ch, strings.to_string(b))
+}
+
+playtest_channel_receive :: proc(ch: ^Playtest_Channel, bytes: []u8) {
+	if ch.closed {
+		return
+	}
+	append(&ch.buffer, ..bytes)
+	for !ch.closed {
+		end := -1
+		for b, i in ch.buffer {
+			if b == '\n' {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			break
+		}
+		if end > PLAYTEST_MAX_LINE_BYTES {
+			playtest_channel_close(ch)
+			return
+		}
+		line := strings.clone(string(ch.buffer[:end]), context.temp_allocator)
+		remove_range(&ch.buffer, 0, end + 1)
+		m, ok := playtest_parse_line(line, ch.allocator)
+		if !ok {
+			playtest_channel_close(ch)
+			return
+		}
+		if _, is_obj := m.(json.Object); !is_obj {
+			json.destroy_value(m, ch.allocator)
+			playtest_channel_close(ch)
+			return
+		}
+		if !ch.authenticated {
+			proof, verified := playtest_verify_runner_answer(m, ch.nonce, ch.game_challenge, context.temp_allocator)
+			json.destroy_value(m, ch.allocator)
+			if !verified {
+				playtest_channel_close(ch)
+				return
+			}
+			b := strings.builder_make(context.temp_allocator)
+			strings.write_string(&b, `{"jsonrpc":"2.0","method":"hello_proof","params":{"game_proof":`)
+			write_escaped(&b, proof)
+			strings.write_string(&b, "}}")
+			channel_send(ch, strings.to_string(b))
+			ch.authenticated = true
+			continue
+		}
+		append(&ch.queue, m)
+	}
+	if len(ch.buffer) > PLAYTEST_MAX_LINE_BYTES {
+		playtest_channel_close(ch)
+	}
+}
+
+playtest_channel_tick :: proc(ch: ^Playtest_Channel, real_ms: f64, scaled_ms: f64 = -1) {
+	if ch.closed {
+		return
+	}
+	playtest_core_frame(ch.core, real_ms, scaled_ms)
+	for line in ch.core.out {
+		channel_send(ch, line)
+		delete(line, ch.core.out.allocator)
+	}
+	clear(&ch.core.out)
+	for ch.authenticated && !ch.closed && !playtest_core_busy(ch.core) && len(ch.queue) > 0 {
+		r := ch.queue[0]
+		ordered_remove(&ch.queue, 0)
+		answer, deferred := playtest_core_handle(ch.core, r, context.temp_allocator)
+		json.destroy_value(r, ch.allocator)
+		if !deferred {
+			channel_send(ch, answer)
+		}
+	}
+}
+
+// Ends the channel for good and gives the game its own clock back.
+playtest_channel_close :: proc(ch: ^Playtest_Channel) {
+	if ch.closed {
+		return
+	}
+	ch.closed = true
+	playtest_core_disconnect(ch.core)
+}
+
+// --- The game's end: a non-blocking loopback socket ----------------------------
+
+Playtest_Control :: struct {
+	active:              bool,
+	ended:               bool,
+	port:                int,
+	engine:              string,
+	handler:             Playtest_Time_Handler,
+	handler_data:        rawptr,
+	unscaled_time_stops: bool,
+	core:                Playtest_Core,
+	channel:             Playtest_Channel,
+	sock:                net.TCP_Socket,
+	connecting:          bool,
+	connected:           bool,
+	attempts:            int,
+	next_attempt:        time.Tick,
+	outgoing:            [dynamic]u8,
+	allocator:           runtime.Allocator,
+}
+
+@(private = "file")
+control_apply :: proc(scale: f64, user_data: rawptr) -> bool {
+	pc := (^Playtest_Control)(user_data)
+	if pc.handler == nil {
+		return true
+	}
+	return pc.handler(scale, pc.handler_data)
+}
+
+@(private = "file")
+control_send :: proc(line: string, user_data: rawptr) {
+	pc := (^Playtest_Control)(user_data)
+	append(&pc.outgoing, ..transmute([]u8)line)
+}
+
+// Creates the pause hook, reading the environment once. Not active (a
+// player's build): every call is a no-op and playtest_time_scale is 1.
+// playtest_control = false switches it off even during a playtest run.
+// engine is shown in the hello, for the run's report only.
+create_playtest_control :: proc(playtest_control := true, engine := "Odin", allocator := context.allocator) -> ^Playtest_Control {
+	control := os.get_env(ENV_PLAYTEST_CONTROL, context.temp_allocator)
+	token := os.get_env(ENV_PLAYTEST_TOKEN, context.temp_allocator)
+	run_id := os.get_env(ENV_PLAYTEST_RUN_ID, context.temp_allocator)
+	pc := playtest_control_from_values(control, token, run_id, playtest_platform(), !playtest_control, engine, allocator)
+	// The temp copy of the control string holds the nonce: wipe it.
+	if len(control) > 0 {
+		crypto.zero_explicit(raw_data(control), len(control))
+	}
+	return pc
+}
+
+// create_playtest_control with the environment's values given (tests, or an
+// engine that reads its own environment).
+playtest_control_from_values :: proc(control, token, run_id, platform: string, switched_off: bool, engine := "Odin", allocator := context.allocator) -> ^Playtest_Control {
+	pc := new(Playtest_Control, allocator)
+	pc.allocator = allocator
+	pc.engine = strings.clone(engine, allocator)
+	pc.outgoing = make([dynamic]u8, allocator)
+	playtest_core_init(&pc.core, 1.0, control_apply, pc, allocator)
+	if !playtest_should_activate(control, token, run_id, platform, switched_off) {
+		return pc
+	}
+	port, nonce, _ := playtest_parse_control(control)
+	pc.port = port
+	pc.active = true
+	challenge := playtest_new_challenge(context.temp_allocator)
+	playtest_channel_init(&pc.channel, nonce, run_id, challenge, &pc.core, control_send, pc, allocator)
+	return pc
+}
+
+// Ends the channel (the game gets its own clock back) and frees everything.
+destroy_playtest_control :: proc(pc: ^Playtest_Control) {
+	if pc == nil {
+		return
+	}
+	playtest_control_close(pc)
+	if pc.active {
+		playtest_channel_destroy(&pc.channel)
+	}
+	playtest_core_destroy(&pc.core)
+	delete(pc.outgoing)
+	delete(pc.engine, pc.allocator)
+	free(pc, pc.allocator)
+}
+
+// The game's handler. Register it right after create, before the first
+// playtest_tick: the hello goes out on the tick that connects, and only a
+// game with a handler says it can be paused. unscaled_time_stops: true when
+// nothing driven by real time moves while the game is paused.
+set_playtest_time_handler :: proc(pc: ^Playtest_Control, handler: Playtest_Time_Handler, user_data: rawptr = nil, unscaled_time_stops := false) {
+	pc.handler = handler
+	pc.handler_data = user_data
+	pc.unscaled_time_stops = unscaled_time_stops
+}
+
+// The scale the game should run at this frame: 0 paused, else the running
+// scale (1 unless the runner asked for slow motion).
+playtest_time_scale :: proc(pc: ^Playtest_Control) -> f64 {
+	return playtest_core_engine_scale(&pc.core)
+}
+
+// True once both sides proved they hold the launch's secret.
+playtest_authenticated :: proc(pc: ^Playtest_Control) -> bool {
+	return pc.active && !pc.ended && pc.channel.authenticated
+}
+
+// True when the hook is off or has ended for good.
+playtest_closed :: proc(pc: ^Playtest_Control) -> bool {
+	return !pc.active || pc.ended
+}
+
+@(private = "file")
+drop_socket :: proc(pc: ^Playtest_Control) {
+	if pc.connecting || pc.connected {
+		net.close(pc.sock)
+	}
+	pc.connecting = false
+	pc.connected = false
+}
+
+// Ends the channel for good: the game gets its own clock back.
+playtest_control_close :: proc(pc: ^Playtest_Control) {
+	if !pc.active || pc.ended {
+		return
+	}
+	pc.ended = true
+	drop_socket(pc)
+	clear(&pc.outgoing)
+	playtest_channel_close(&pc.channel)
+}
+
+@(private = "file")
+on_connected :: proc(pc: ^Playtest_Control) {
+	pc.connecting = false
+	pc.connected = true
+	capable := pc.handler != nil
+	playtest_channel_say_hello(
+		&pc.channel,
+		"odin",
+		VERSION,
+		pc.engine,
+		capable ? "callback" : "none",
+		capable ? (pc.unscaled_time_stops ? "stops" : "keeps_running") : "unknown",
+		capable,
+	)
+}
+
+@(private = "file")
+start_attempt :: proc(pc: ^Playtest_Control) {
+	pc.attempts += 1
+	pc.next_attempt = time.tick_add(time.tick_now(), PLAYTEST_CONNECT_INTERVAL_MS * time.Millisecond)
+	sock, status := _playtest_connect_start(pc.port)
+	switch status {
+	case .Connected:
+		pc.sock = sock
+		on_connected(pc)
+	case .Pending:
+		pc.sock = sock
+		pc.connecting = true
+	case .Failed:
+	}
+}
+
+@(private = "file")
+read_all :: proc(pc: ^Playtest_Control) -> bool {
+	buf: [8192]u8
+	for {
+		n, err := net.recv_tcp(pc.sock, buf[:])
+		if err == .Would_Block || err == .Interrupted {
+			return true
+		}
+		if err != nil || n == 0 {
+			return false
+		}
+		playtest_channel_receive(&pc.channel, buf[:n])
+		if pc.channel.closed {
+			return false
+		}
+	}
+}
+
+@(private = "file")
+write_all :: proc(pc: ^Playtest_Control) -> bool {
+	for len(pc.outgoing) > 0 {
+		n, err := net.send_tcp(pc.sock, pc.outgoing[:])
+		if n > 0 {
+			remove_range(&pc.outgoing, 0, n)
+		}
+		if err == .Would_Block || err == .Interrupted {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// Call once a frame on the game thread with the real milliseconds since the
+// last frame. scaled_ms is the game time the frame ran when the game knows
+// it; by default real_ms times playtest_time_scale. Never blocks.
+playtest_tick :: proc(pc: ^Playtest_Control, real_ms: f64, scaled_ms: f64 = -1) {
+	if pc == nil || !pc.active || pc.ended {
+		return
+	}
+	if !pc.connected {
+		if pc.connecting {
+			switch _playtest_connect_poll(pc.sock) {
+			case .Connected:
+				on_connected(pc)
+			case .Failed:
+				drop_socket(pc)
+			case .Pending:
+				if time.tick_diff(pc.next_attempt, time.tick_now()) >= 0 {
+					drop_socket(pc) // give this attempt up
+				}
+			}
+		}
+		if !pc.connected && !pc.connecting {
+			if pc.attempts >= PLAYTEST_CONNECT_ATTEMPTS {
+				playtest_control_close(pc)
+				return
+			}
+			if pc.attempts == 0 || time.tick_diff(pc.next_attempt, time.tick_now()) >= 0 {
+				start_attempt(pc)
+			}
+		}
+	}
+	if pc.connected && !read_all(pc) {
+		playtest_control_close(pc)
+		return
+	}
+	playtest_channel_tick(&pc.channel, real_ms, scaled_ms)
+	if pc.channel.closed {
+		playtest_control_close(pc)
+		return
+	}
+	if pc.connected && !write_all(pc) {
+		playtest_control_close(pc)
+	}
+}
+
+Playtest_Connect_Status :: enum {
+	Failed,
+	Pending,
+	Connected,
+}

@@ -1,0 +1,646 @@
+// playtest_control_test.odin - the playtest pause hook against
+// testdata/pause-hook-vectors.json, a byte for byte copy of the platform's
+// docs/playtest/pause-hook-vectors.json: control strings, activation,
+// requests, sessions, limits, the handshake proofs and every answer the
+// game must refuse. Then the real hook over a loopback socket against a
+// small fake runner.
+
+package ravensight
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:math"
+import "core:net"
+import "core:strings"
+import "core:testing"
+import "core:time"
+
+PAUSE_HOOK_VECTORS :: #load("testdata/pause-hook-vectors.json", string)
+
+@(private = "file")
+PAUSE :: `{"jsonrpc":"2.0","id":1,"method":"pause"}`
+
+@(private = "file")
+vectors :: proc(t: ^testing.T) -> json.Object {
+	parsed, err := json.parse_string(PAUSE_HOOK_VECTORS, .JSON, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	root, _ := parsed.(json.Object)
+	return root
+}
+
+@(private = "file")
+num :: proc(v: json.Value) -> f64 {
+	#partial switch x in v {
+	case json.Float:
+		return f64(x)
+	case json.Integer:
+		return f64(x)
+	}
+	return math.nan_f64()
+}
+
+@(private = "file")
+str :: proc(v: json.Value) -> string {
+	s, _ := v.(json.String)
+	return string(s)
+}
+
+@(private = "file")
+obj :: proc(v: json.Value) -> json.Object {
+	o, _ := v.(json.Object)
+	return o
+}
+
+@(private = "file")
+arr :: proc(v: json.Value) -> json.Array {
+	a, _ := v.(json.Array)
+	return a
+}
+
+@(private = "file")
+parse :: proc(s: string) -> json.Value {
+	v, _ := json.parse_string(s, .JSON, allocator = context.temp_allocator)
+	return v
+}
+
+@(private = "file")
+to_json :: proc(v: json.Value) -> string {
+	data, _ := json.marshal(v, allocator = context.temp_allocator)
+	return string(data)
+}
+
+@(private = "file")
+same :: proc(a, b: json.Value) -> bool {
+	_, a_num := a.(json.Float)
+	_, b_num := b.(json.Float)
+	if a_num && b_num {
+		return abs(num(a) - num(b)) < 0.001
+	}
+	return to_json(a) == to_json(b)
+}
+
+// Every key of expected is in actual with the same value.
+@(private = "file")
+subset :: proc(actual, expected: json.Value) -> bool {
+	a := obj(actual)
+	for k, v in obj(expected) {
+		got, has := a[k]
+		if !has || !same(got, v) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+core_state :: proc(c: ^Playtest_Core) -> json.Value {
+	return parse(playtest_core_state(c, context.temp_allocator))
+}
+
+@(test)
+test_pause_hook_limits :: proc(t: ^testing.T) {
+	root := vectors(t)
+	testing.expect_value(t, num(root["version"]), 1)
+	l := obj(root["limits"])
+	testing.expect_value(t, num(l["protocol"]), PLAYTEST_PROTOCOL)
+	testing.expect_value(t, num(l["max_line_bytes"]), PLAYTEST_MAX_LINE_BYTES)
+	testing.expect_value(t, num(l["connect_attempts"]), PLAYTEST_CONNECT_ATTEMPTS)
+	testing.expect_value(t, num(l["connect_interval_ms"]), PLAYTEST_CONNECT_INTERVAL_MS)
+	testing.expect_value(t, num(l["timeout_ms_default"]), PLAYTEST_TIMEOUT_DEFAULT)
+	testing.expect_value(t, num(l["timeout_ms_min"]), PLAYTEST_TIMEOUT_MIN)
+	testing.expect_value(t, num(l["timeout_ms_max"]), PLAYTEST_TIMEOUT_MAX)
+	testing.expect_value(t, num(l["advance_ms_min"]), PLAYTEST_ADVANCE_MIN)
+	testing.expect_value(t, num(l["advance_ms_max"]), PLAYTEST_ADVANCE_MAX)
+	testing.expect_value(t, num(l["advance_guard_extra_ms"]), PLAYTEST_GUARD_EXTRA_MS)
+}
+
+@(test)
+test_pause_hook_control_strings :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(root["control_strings"])
+	testing.expect(t, len(cases) > 10)
+	for c in cases {
+		o := obj(c)
+		port, nonce, ok := playtest_parse_control(str(o["value"]))
+		valid, _ := o["valid"].(json.Boolean)
+		testing.expectf(t, ok == bool(valid), "control %q", str(o["value"]))
+		if ok {
+			testing.expect_value(t, f64(port), num(o["port"]))
+			testing.expect_value(t, nonce, str(o["nonce"]))
+		}
+	}
+}
+
+@(test)
+test_pause_hook_activation :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(root["activation"])
+	testing.expect(t, len(cases) >= 8)
+	for c in cases {
+		o := obj(c)
+		env := obj(o["env"])
+		off, _ := o["switched_off"].(json.Boolean)
+		want, _ := o["active"].(json.Boolean)
+		got := playtest_should_activate(
+			str(env[ENV_PLAYTEST_CONTROL]),
+			str(env[ENV_PLAYTEST_TOKEN]),
+			str(env[ENV_PLAYTEST_RUN_ID]),
+			str(o["platform"]),
+			bool(off),
+		)
+		testing.expectf(t, got == bool(want), "activation %s", str(o["name"]))
+	}
+	testing.expect_value(t, playtest_platform(), "desktop")
+}
+
+@(test)
+test_pause_hook_requests :: proc(t: ^testing.T) {
+	root := vectors(t)
+	cases := arr(root["requests"])
+	testing.expect(t, len(cases) > 20)
+	for c in cases {
+		o := obj(c)
+		core: Playtest_Core
+		playtest_core_init(&core)
+		defer playtest_core_destroy(&core)
+		if str(o["start"]) == "paused" {
+			playtest_core_handle(&core, parse(PAUSE), context.temp_allocator)
+		}
+		answer, deferred := playtest_core_handle(&core, o["request"], context.temp_allocator)
+		expect := obj(o["expect"])
+		ok: bool
+		a := parse(answer)
+		if e, has := expect["error"]; has {
+			err := obj(obj(a)["error"])
+			ok = !deferred && same(err["code"], e) && subset(core_state(&core), expect["after"])
+		} else {
+			ok = !deferred && subset(obj(a)["result"], expect["result"])
+		}
+		testing.expectf(t, ok, "request %s: %s", str(o["name"]), answer)
+	}
+}
+
+@(test)
+test_pause_hook_sessions :: proc(t: ^testing.T) {
+	root := vectors(t)
+	sessions := arr(root["sessions"])
+	testing.expect(t, len(sessions) >= 8)
+	for s in sessions {
+		so := obj(s)
+		core: Playtest_Core
+		playtest_core_init(&core)
+		defer playtest_core_destroy(&core)
+		held := make([dynamic]json.Value, context.temp_allocator)
+		for step in arr(so["steps"]) {
+			st := obj(step)
+			ok := true
+			if f, has := st["frame"]; has {
+				fo := obj(f)
+				scaled := -1.0
+				if sm, has_scaled := fo["scaled_ms"]; has_scaled {
+					scaled = num(sm)
+				}
+				playtest_core_frame(&core, num(fo["real_ms"]), scaled)
+				for line in playtest_core_take(&core, context.temp_allocator) {
+					append(&held, parse(line))
+					delete(line, core.out.allocator)
+				}
+			} else if r, has_request := st["request"]; has_request {
+				answer, deferred := playtest_core_handle(&core, r, context.temp_allocator)
+				if _, is_text := st["expect"].(json.String); is_text {
+					ok = deferred
+				} else {
+					ok = !deferred && subset(obj(parse(answer))["result"], obj(st["expect"])["result"])
+				}
+			} else if es, has_state := st["expect_state"]; has_state {
+				ok = subset(core_state(&core), es)
+			} else if _, has_none := st["expect_no_answer"]; has_none {
+				ok = len(held) == 0
+			} else if _, has_dc := st["disconnect"]; has_dc {
+				playtest_core_disconnect(&core)
+			} else if es, has_scale := st["expect_engine_scale"]; has_scale {
+				ok = abs(playtest_core_engine_scale(&core) - num(es)) < 1e-9
+			} else {
+				want, is_answer := st["expect_answer"]
+				if !is_answer {
+					want = st["expect_notification"]
+				}
+				wo := obj(want)
+				ok = false
+				for m, i in held {
+					mo := obj(m)
+					match := is_answer ? same(mo["id"], wo["id"]) : str(mo["method"]) == str(wo["method"])
+					if !match {
+						continue
+					}
+					ok = subset(mo[is_answer ? "result" : "params"], wo[is_answer ? "result" : "params"])
+					ordered_remove(&held, i)
+					break
+				}
+			}
+			testing.expectf(t, ok, "session %s, step %s", str(so["name"]), to_json(step))
+		}
+	}
+}
+
+@(private = "file")
+Engine :: struct {
+	scale:   f64,
+	allow:   bool,
+	applied: [dynamic]f64,
+}
+
+@(private = "file")
+engine_apply :: proc(scale: f64, user_data: rawptr) -> bool {
+	e := (^Engine)(user_data)
+	if !e.allow {
+		return false
+	}
+	e.scale = scale
+	append(&e.applied, scale)
+	return true
+}
+
+@(test)
+test_pause_hook_handler_refusal_changes_nothing :: proc(t: ^testing.T) {
+	e := Engine{scale = 1, applied = make([dynamic]f64, context.temp_allocator)}
+	core: Playtest_Core
+	playtest_core_init(&core, 1, engine_apply, &e)
+	defer playtest_core_destroy(&core)
+	answer, _ := playtest_core_handle(&core, parse(PAUSE), context.temp_allocator)
+	testing.expect_value(t, num(obj(obj(parse(answer))["error"])["code"]), -32000)
+	testing.expect(t, !core.paused)
+	e.allow = true
+	answer, _ = playtest_core_handle(&core, parse(PAUSE), context.temp_allocator)
+	testing.expect(t, core.paused && e.scale == 0)
+	// Integral floats are integers.
+	answer, _ = playtest_core_handle(&core, parse(`{"jsonrpc":"2.0","id":2.0,"method":"pause","params":{"timeout_ms":1000.0}}`), context.temp_allocator)
+	testing.expect(t, strings.contains(answer, `"result"`) && strings.contains(answer, `"id":2,`))
+}
+
+@(test)
+test_pause_hook_handshake_proofs :: proc(t: ^testing.T) {
+	root := vectors(t)
+	proofs := arr(obj(root["handshake"])["proofs"])
+	testing.expect(t, len(proofs) > 0)
+	for p in proofs {
+		o := obj(p)
+		got := playtest_proof(str(o["nonce"]), str(o["label"]), str(o["challenge"]), context.temp_allocator)
+		testing.expect_value(t, got, str(o["proof"]))
+	}
+	a := playtest_new_challenge(context.temp_allocator)
+	b := playtest_new_challenge(context.temp_allocator)
+	testing.expect(t, a != b && playtest_is_hex64(a) && playtest_is_hex64(b))
+	upper := strings.repeat("A", 64, context.temp_allocator)
+	testing.expect(t, !playtest_same_hex(upper, upper))
+}
+
+@(private = "file")
+Sent :: struct {
+	lines: [dynamic]string,
+}
+
+@(private = "file")
+record_line :: proc(line: string, user_data: rawptr) {
+	s := (^Sent)(user_data)
+	append(&s.lines, strings.clone(line, context.temp_allocator))
+}
+
+@(test)
+test_pause_hook_handshake_game_side :: proc(t: ^testing.T) {
+	root := vectors(t)
+	g := obj(obj(root["handshake"])["game"])
+	nonce, gc := str(g["nonce"]), str(g["game_challenge"])
+	accept := obj(g["accept"])
+	proof, ok := playtest_verify_runner_answer(accept["answer"], nonce, gc, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, proof, str(accept["game_proof"]))
+
+	{
+		// The whole line protocol, with a capable game.
+		e := Engine{scale = 1, allow = true, applied = make([dynamic]f64, context.temp_allocator)}
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		core: Playtest_Core
+		playtest_core_init(&core, 1, engine_apply, &e)
+		defer playtest_core_destroy(&core)
+		ch: Playtest_Channel
+		playtest_channel_init(&ch, nonce, str(g["run_id"]), gc, &core, record_line, &sent)
+		defer playtest_channel_destroy(&ch)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", "callback", "keeps_running", true)
+		hello := sent.lines[len(sent.lines) - 1]
+		testing.expect(t, !strings.contains(hello, nonce))
+		hp := obj(obj(parse(hello))["params"])
+		testing.expect_value(t, str(hp["game_challenge"]), gc)
+		testing.expect_value(t, len(arr(hp["capabilities"])), 5)
+		answer := strings.concatenate({to_json(accept["answer"]), "\n"}, context.temp_allocator)
+		playtest_channel_receive(&ch, transmute([]u8)answer)
+		testing.expect(t, ch.authenticated)
+		last := sent.lines[len(sent.lines) - 1]
+		testing.expect(t, strings.contains(last, `"hello_proof"`) && strings.contains(last, str(accept["game_proof"])))
+		playtest_channel_receive(&ch, transmute([]u8)string(PAUSE + "\n"))
+		playtest_channel_tick(&ch, 16, 16)
+		testing.expect(t, e.scale == 0 && core.paused)
+		playtest_channel_receive(&ch, transmute([]u8)string(`{"jsonrpc":"2.0","id":2,"method":"advance","params":{"ms":50}}` + "\n"))
+		for _ in 0 ..< 5 {
+			playtest_channel_tick(&ch, 20, 20 * e.scale)
+		}
+		testing.expect(t, e.scale == 0 && core.clock_ms >= 50)
+		big := strings.repeat(" ", PLAYTEST_MAX_LINE_BYTES + 1, context.temp_allocator)
+		playtest_channel_receive(&ch, transmute([]u8)big)
+		testing.expect(t, ch.closed && e.scale == 1 && !core.paused)
+	}
+	{
+		// A hello without a handler advertises nothing.
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		core: Playtest_Core
+		playtest_core_init(&core)
+		defer playtest_core_destroy(&core)
+		ch: Playtest_Channel
+		playtest_channel_init(&ch, nonce, "run_1", gc, &core, record_line, &sent)
+		defer playtest_channel_destroy(&ch)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", "none", "unknown", false)
+		hp := obj(obj(parse(sent.lines[0]))["params"])
+		testing.expect_value(t, len(arr(hp["capabilities"])), 0)
+	}
+
+	// Every refused answer closes, resumes and obeys nothing after it.
+	refused := make([dynamic]string, context.temp_allocator)
+	for r in arr(g["rejects"]) {
+		append(&refused, str(obj(r)["line"]))
+	}
+	testing.expect(t, len(refused) >= 10)
+	replay := strings.concatenate(
+		{
+			`{"jsonrpc":"2.0","id":0,"result":{"protocol":1,"runner_proof":"`,
+			str(obj(accept["answer"])["result"].(json.Object)["runner_proof"]),
+			`","runner_challenge":"`,
+			gc,
+			`"}}`,
+		},
+		context.temp_allocator,
+	)
+	append(&refused, replay, PAUSE, "\xff\xfe")
+	for line in refused {
+		e := Engine{scale = 1, allow = true, applied = make([dynamic]f64, context.temp_allocator)}
+		core: Playtest_Core
+		playtest_core_init(&core, 1, engine_apply, &e)
+		ch: Playtest_Channel
+		sent := Sent{make([dynamic]string, context.temp_allocator)}
+		playtest_channel_init(&ch, nonce, "run_1", gc, &core, record_line, &sent)
+		playtest_channel_say_hello(&ch, "odin", "test", "host", "callback", "keeps_running", true)
+		input := strings.concatenate({line, "\n", PAUSE, "\n"}, context.temp_allocator)
+		playtest_channel_receive(&ch, transmute([]u8)input)
+		playtest_channel_tick(&ch, 16, 16)
+		testing.expectf(
+			t,
+			ch.closed && !ch.authenticated && e.scale == 1 && !core.paused && len(e.applied) == 0 && len(sent.lines) == 1,
+			"refused line obeyed: %.60s",
+			line,
+		)
+		playtest_channel_destroy(&ch)
+		playtest_core_destroy(&core)
+	}
+}
+
+@(test)
+test_pause_hook_inactive_without_environment :: proc(t: ^testing.T) {
+	// The test process has no playtest variables.
+	pc := create_playtest_control()
+	defer destroy_playtest_control(pc)
+	testing.expect(t, !pc.active)
+	playtest_tick(pc, 16)
+	testing.expect_value(t, playtest_time_scale(pc), 1)
+	testing.expect(t, playtest_closed(pc))
+
+	control := "tcp://127.0.0.1:47123/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	off := playtest_control_from_values(control, "pt_x", "run_1", "desktop", true)
+	defer destroy_playtest_control(off)
+	testing.expect(t, !off.active)
+	web := playtest_control_from_values(control, "pt_x", "run_1", "web", false)
+	defer destroy_playtest_control(web)
+	testing.expect(t, !web.active)
+}
+
+// --- Loopback: the real hook against a small fake runner -----------------------
+
+@(private = "file")
+Fake_Runner :: struct {
+	listener: net.TCP_Socket,
+	conn:     net.TCP_Socket,
+	has_conn: bool,
+	closed:   bool,
+	port:     int,
+	nonce:    string,
+	buf:      [dynamic]u8,
+}
+
+@(private = "file")
+runner_start :: proc(t: ^testing.T) -> (r: Fake_Runner, ok: bool) {
+	listener, err := net.listen_tcp(net.Endpoint{net.IP4_Loopback, 0})
+	if err != nil {
+		testing.fail(t)
+		return
+	}
+	net.set_blocking(listener, false)
+	ep, _ := net.bound_endpoint(listener)
+	r.listener = listener
+	r.port = ep.port
+	r.nonce = playtest_new_challenge(context.temp_allocator)
+	r.buf = make([dynamic]u8, context.temp_allocator)
+	return r, true
+}
+
+@(private = "file")
+runner_stop :: proc(r: ^Fake_Runner) {
+	if r.has_conn && !r.closed {
+		net.close(r.conn)
+	}
+	net.close(r.listener)
+}
+
+@(private = "file")
+runner_control :: proc(r: ^Fake_Runner) -> string {
+	return fmt.tprintf("tcp://127.0.0.1:%d/%s", r.port, r.nonce)
+}
+
+// Accepts and reads without blocking; a whole line when one has arrived.
+@(private = "file")
+runner_poll :: proc(r: ^Fake_Runner) -> (line: string, got: bool) {
+	if !r.has_conn {
+		conn, _, err := net.accept_tcp(r.listener)
+		if err != nil {
+			return
+		}
+		net.set_blocking(conn, false)
+		r.conn = conn
+		r.has_conn = true
+	}
+	if r.closed {
+		return
+	}
+	chunk: [4096]u8
+	n, err := net.recv_tcp(r.conn, chunk[:])
+	if err == nil && n == 0 {
+		r.closed = true
+	} else if err == .Connection_Closed {
+		r.closed = true
+	} else if n > 0 {
+		append(&r.buf, ..chunk[:n])
+	}
+	for b, i in r.buf {
+		if b == '\n' {
+			line = strings.clone(string(r.buf[:i]), context.temp_allocator)
+			remove_range(&r.buf, 0, i + 1)
+			return line, true
+		}
+	}
+	return
+}
+
+@(private = "file")
+runner_send :: proc(r: ^Fake_Runner, line: string) {
+	out := strings.concatenate({line, "\n"}, context.temp_allocator)
+	net.send_tcp(r.conn, transmute([]u8)out)
+}
+
+@(private = "file")
+step :: proc(pc: ^Playtest_Control) {
+	playtest_tick(pc, 10)
+	time.sleep(2 * time.Millisecond)
+}
+
+// Ticks the game until the runner has a line, for at most 5 seconds.
+@(private = "file")
+wait_line :: proc(pc: ^Playtest_Control, r: ^Fake_Runner) -> (string, bool) {
+	deadline := time.tick_add(time.tick_now(), 5 * time.Second)
+	for time.tick_diff(time.tick_now(), deadline) > 0 {
+		step(pc)
+		if line, got := runner_poll(r); got {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+wait_closed :: proc(pc: ^Playtest_Control, limit: time.Duration) -> bool {
+	deadline := time.tick_add(time.tick_now(), limit)
+	for time.tick_diff(time.tick_now(), deadline) > 0 {
+		step(pc)
+		if playtest_closed(pc) {
+			return true
+		}
+	}
+	return false
+}
+
+@(test)
+test_pause_hook_loopback_pause_and_advance :: proc(t: ^testing.T) {
+	r, ok := runner_start(t)
+	if !ok {
+		return
+	}
+	defer runner_stop(&r)
+	pc := playtest_control_from_values(runner_control(&r), "pt_test", "run_loop", "desktop", false)
+	defer destroy_playtest_control(pc)
+	testing.expect(t, pc.active)
+	e := Engine{scale = 1, allow = true, applied = make([dynamic]f64, context.temp_allocator)}
+	set_playtest_time_handler(pc, engine_apply, &e)
+
+	hello, got := wait_line(pc, &r)
+	testing.expect(t, got)
+	testing.expect(t, !strings.contains(hello, r.nonce))
+	hp := obj(obj(parse(hello))["params"])
+	testing.expect_value(t, str(hp["pause_mode"]), "callback")
+	testing.expect_value(t, str(hp["run_id"]), "run_loop")
+	testing.expect_value(t, len(arr(hp["capabilities"])), 5)
+	gc := str(hp["game_challenge"])
+	rc := playtest_new_challenge(context.temp_allocator)
+	runner_send(
+		&r,
+		fmt.tprintf(
+			`{{"jsonrpc":"2.0","id":0,"result":{{"protocol":1,"runner_proof":"%s","runner_challenge":"%s"}}}}`,
+			playtest_proof(r.nonce, "runner", gc, context.temp_allocator),
+			rc,
+		),
+	)
+	proof_line, got_proof := wait_line(pc, &r)
+	testing.expect(t, got_proof)
+	game_proof := str(obj(obj(parse(proof_line))["params"])["game_proof"])
+	testing.expect_value(t, game_proof, playtest_proof(r.nonce, "game", rc, context.temp_allocator))
+	testing.expect(t, playtest_authenticated(pc))
+
+	runner_send(&r, PAUSE)
+	answer, _ := wait_line(pc, &r)
+	testing.expect(t, strings.contains(answer, `"paused":true`))
+	testing.expect_value(t, playtest_time_scale(pc), 0)
+
+	runner_send(&r, `{"jsonrpc":"2.0","id":2,"method":"advance","params":{"ms":100}}`)
+	advanced, _ := wait_line(pc, &r)
+	result := obj(obj(parse(advanced))["result"])
+	testing.expectf(t, num(result["advanced_ms"]) >= 100, "advance answered %s", advanced)
+	testing.expect_value(t, playtest_time_scale(pc), 0) // parked again
+
+	// The runner goes away: the game gets its own clock back.
+	net.close(r.conn)
+	r.closed = true
+	testing.expect(t, wait_closed(pc, 5 * time.Second))
+	testing.expect_value(t, playtest_time_scale(pc), 1)
+	testing.expect(t, len(e.applied) >= 2 && e.applied[0] == 0 && e.applied[len(e.applied) - 1] == 1)
+}
+
+@(test)
+test_pause_hook_loopback_bad_proof_closes :: proc(t: ^testing.T) {
+	r, ok := runner_start(t)
+	if !ok {
+		return
+	}
+	defer runner_stop(&r)
+	pc := playtest_control_from_values(runner_control(&r), "pt_test", "run_loop", "desktop", false)
+	defer destroy_playtest_control(pc)
+	e := Engine{scale = 1, allow = true, applied = make([dynamic]f64, context.temp_allocator)}
+	set_playtest_time_handler(pc, engine_apply, &e)
+	_, got := wait_line(pc, &r)
+	testing.expect(t, got)
+	// A process that does not hold the nonce guesses a proof, then commands.
+	runner_send(
+		&r,
+		fmt.tprintf(
+			`{{"jsonrpc":"2.0","id":0,"result":{{"protocol":1,"runner_proof":"%s","runner_challenge":"%s"}}}}`,
+			strings.repeat("0", 64, context.temp_allocator),
+			playtest_new_challenge(context.temp_allocator),
+		),
+	)
+	runner_send(&r, PAUSE)
+	testing.expect(t, wait_closed(pc, 5 * time.Second))
+	testing.expect(t, !playtest_authenticated(pc))
+	testing.expect_value(t, len(e.applied), 0)
+	testing.expect_value(t, playtest_time_scale(pc), 1)
+	// The runner sees the close and nothing more.
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for !r.closed && time.tick_diff(time.tick_now(), deadline) > 0 {
+		line, more := runner_poll(&r)
+		testing.expectf(t, !more, "the game sent %s after a bad proof", line)
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, r.closed)
+}
+
+@(test)
+test_pause_hook_no_runner_gives_up :: proc(t: ^testing.T) {
+	// Nothing listens: 40 attempts 250 ms apart, then never again.
+	r, ok := runner_start(t)
+	if !ok {
+		return
+	}
+	control := runner_control(&r)
+	net.close(r.listener)
+	pc := playtest_control_from_values(control, "pt_test", "run_loop", "desktop", false)
+	defer destroy_playtest_control(pc)
+	start := time.tick_now()
+	testing.expect(t, wait_closed(pc, 15 * time.Second))
+	took := time.duration_milliseconds(time.tick_since(start))
+	testing.expectf(t, took >= 9000, "gave up after %v ms", took)
+	testing.expect_value(t, pc.attempts, PLAYTEST_CONNECT_ATTEMPTS)
+	testing.expect_value(t, playtest_time_scale(pc), 1)
+}

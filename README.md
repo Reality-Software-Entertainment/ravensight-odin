@@ -780,6 +780,62 @@ With a token:
 
 `is_playtest(client)` says whether a token was found.
 
+### Pause hook (time control between decisions)
+
+A playtester's model takes a while to decide, and a live game keeps running
+meanwhile. The pause hook lets the playtest runner stop the game's clock
+between decisions, slow it down, or run it for an exact stretch of game time.
+
+Odin has no engine clock the SDK could stop, so it does not pause your game
+by itself. It hands your game the scale to run at, and your game applies it.
+Create the hook once at startup, register a handler before the first
+`playtest_tick`, tick it once a frame and multiply your simulation's delta
+time by the scale:
+
+```odin
+pc := ravensight.create_playtest_control() // off unless the runner launched the game
+defer ravensight.destroy_playtest_control(pc)
+
+game_speed := 1.0
+on_scale :: proc(scale: f64, user_data: rawptr) -> bool {
+	(^f64)(user_data)^ = scale // 0 paused, 0 < scale <= 1 slowed or normal
+	return true // false refuses the change
+}
+ravensight.set_playtest_time_handler(pc, on_scale, &game_speed, unscaled_time_stops = false)
+
+for running {
+	real_ms := frame_milliseconds()
+	ravensight.playtest_tick(pc, real_ms) // never blocks
+	update(real_ms * game_speed) // or real_ms * ravensight.playtest_time_scale(pc)
+	render()
+}
+```
+
+* **A game that does not register a handler is not paused.** Its hello tells
+  the runner it cannot be paused (no capabilities), and the run plays it in
+  real time exactly as before. `playtest_time_scale` still works for a game
+  that only reads it, but only the handler says the game applies it.
+* Pass `unscaled_time_stops = true` only when nothing driven by real time
+  (UI animation, wall clock timers) moves while the scale is 0. The run's
+  report states it.
+* It starts only when `RAVENSIGHT_PLAYTEST_CONTROL`,
+  `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` are all set
+  (the runner sets them when it launches the game), on Windows, macOS or
+  Linux. A player's build never has them, so it never opens a socket. The
+  command line does not turn it on. Switch it off with
+  `create_playtest_control(playtest_control = false)`.
+* It needs no ingest key and no `Client`, and sends nothing to Ravensight.
+  It connects only to the runner on `127.0.0.1`, and both sides prove they
+  hold the launch's secret before any command is obeyed; the secret itself
+  never crosses the socket and is never logged.
+* A pause always ends: with no word from the runner for the pause's time
+  limit (30 seconds by default), and at once if the runner goes away, the
+  game gets its own speed back. The handler is called with the new scale.
+* Single threaded, like the client: create it, register the handler and
+  tick it on the game thread. On Windows the connect to the loopback port
+  is a blocking call that answers at once; everything after it is
+  non-blocking.
+
 ## Joining a session from a game server
 
 `session_token(client)` returns the current session token, or `""` until a
@@ -801,6 +857,8 @@ ravensight/
   errors.odin       automatic error capture: the logger, the assertion
                     procedure, the crash file, caps and the trail.
   scrub.odin        the device scrub, pure, tested against the shared vectors.
+  playtest_control.odin  the playtest pause hook: control string, handshake,
+                    time core and a non-blocking loopback socket.
   curl.odin         minimal libcurl foreign binding (multi interface).
   core_test.odin    deterministic tests for every retry path.
   client_test.odin  the public API through a fake transport.
