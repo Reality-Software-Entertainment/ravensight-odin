@@ -3,7 +3,7 @@
 All notable changes to the Ravensight Odin SDK. Before 1.0, a minor version
 may break the API.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-03
 
 ### Added
 
