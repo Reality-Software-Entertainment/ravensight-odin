@@ -10,7 +10,7 @@ your main loop.
 * Docs: https://ravensight.io/docs/
 * Privacy: a random device id saved per install, no advertising identifier, a saved player opt-out (`set_tracking_enabled`), no tracking permission prompt needed. What your store label can say: https://ravensight.io/docs/#privacy-label
 * Odin: tested with `dev-2026-08` (the release CI pins)
-* Version 0.8.0. Shipping a build anyone can download? Read "Public builds" below.
+* Version 0.9.0. Shipping a build anyone can download? Read "Public builds" below.
 
 ## Verification status
 
@@ -780,6 +780,193 @@ With a token:
 
 `is_playtest(client)` says whether a token was found.
 
+### Pause hook (time control between decisions)
+
+A playtester's model takes a while to decide, and a live game keeps running
+meanwhile. The pause hook lets the playtest runner stop the game's clock
+between decisions, slow it down, or run it for an exact stretch of game time.
+
+Odin has no engine clock the SDK could stop, so it does not pause your game
+by itself. It hands your game the scale to run at, and your game applies it.
+Create the hook once at startup, register a handler before the first
+`playtest_tick`, tick it once a frame and multiply your simulation's delta
+time by the scale:
+
+```odin
+pc := ravensight.create_playtest_control() // off unless the runner launched the game
+defer ravensight.destroy_playtest_control(pc)
+
+game_speed := 1.0
+on_scale :: proc(scale: f64, user_data: rawptr) -> bool {
+	(^f64)(user_data)^ = scale // 0 paused, 0 < scale <= 1 slowed or normal
+	return true // false refuses the change
+}
+ravensight.set_playtest_time_handler(pc, on_scale, &game_speed, unscaled_time_stops = false)
+
+for running {
+	real_ms := frame_milliseconds()
+	ravensight.playtest_tick(pc, real_ms) // never blocks
+	update(real_ms * game_speed) // or real_ms * ravensight.playtest_time_scale(pc)
+	render()
+}
+```
+
+* **A game that does not register a handler is not paused.** Its hello tells
+  the runner it cannot be paused (`pause_mode` `none`, `unscaled_time`
+  `unknown`, no capabilities, whatever `unscaled_time_stops` says), and the
+  run plays it in real time exactly as before. With a handler the hello says
+  `pause_mode` `callback`. `playtest_time_scale` still works for a game
+  that only reads it, but only the handler says the game applies it.
+* Pass `unscaled_time_stops = true` only when nothing driven by real time
+  (UI animation, wall clock timers) moves while the scale is 0. The run's
+  report states it.
+* It starts only when `RAVENSIGHT_PLAYTEST_CONTROL`,
+  `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` are all set
+  (the runner sets them when it launches the game), on Windows, macOS or
+  Linux. A player's build never has them, so it never opens a socket. The
+  command line does not turn it on. Switch it off with
+  `create_playtest_control(playtest_control = false)`.
+* It needs no ingest key and no `Client`, and sends nothing to Ravensight.
+  It connects only to the runner on `127.0.0.1`, and both sides prove they
+  hold the launch's secret before any command is obeyed; the secret itself
+  never crosses the socket and is never logged.
+* A pause always ends: with no word from the runner for the pause's time
+  limit (30 seconds by default), and at once if the runner goes away, the
+  game gets its own speed back. The handler is called once with the new
+  scale, and the pause ends whatever it returns: `playtest_time_scale` is
+  the running scale again and the run records whether your handler
+  refused. A refusal only keeps the state as it was when the runner itself
+  asked.
+* The handshake's challenge comes from the operating system's
+  cryptographic random source through `core:crypto` (`BCryptGenRandom` on
+  Windows, `arc4random_buf` on macOS, `getrandom` on Linux).
+* Single threaded, like the client: create it, register the handler and
+  tick it on the game thread. On Windows the connect to the loopback port
+  is a blocking call that answers at once; everything after it is
+  non-blocking.
+
+### 3D view for the playtest
+
+The playtest runner can check a 3D game for the player stuck on geometry or
+falling out of the world, the camera inside a wall or upside down, and moves
+that go nowhere. It needs your game's own numbers, so this is opt in: register
+a view provider next to the time handler, before the first `playtest_tick`.
+
+```odin
+on_view :: proc(view: ^ravensight.View3d, user_data: rawptr) -> bool {
+	game := (^Game)(user_data)
+	if !game.has_camera {
+		return false // no 3D view right now
+	}
+	view.camera_position = game.camera.position
+	view.camera_forward = game.camera.forward // any length, sent as unit
+	view.camera_up = game.camera.up
+	view.obstructed = camera_inside_geometry(game) // solid within the near plane
+	view.obstructed_by = "Wall_03" // optional
+	view.player = ravensight.View3d_Player {
+		name         = "Player",
+		position     = game.player.position,
+		velocity     = game.player.velocity,
+		grounded     = game.player.on_floor,
+		against_wall = false,
+	}
+	view.world = ravensight.View3d_World{min = {-30, -1, -30}, max = {30, 12, 30}} // optional level bounds
+	view.game_paused = game.pause_menu_open // your own pause, not the runner's
+	return true
+}
+ravensight.set_playtest_view_provider(pc, on_view, &game)
+```
+
+* Metres, with Y up. `player` and `world` are optional (leave them `nil`);
+  without `world` there is no "fell out of the world" check.
+* The runner asks only when the hello offered the view: a provider was
+  registered when the game connected and a time handler was registered too
+  (a game the runner cannot pause offers nothing). Pass `nil` to switch the
+  view off.
+* Only the local runner that launched the game reads it, over the same
+  loopback channel. Nothing is sent to Ravensight, and nothing is read on its
+  own: the provider runs on the game thread inside `playtest_tick`, only when
+  the runner asks.
+* The SDK checks what you fill in: a view with a number that is not finite
+  or is above 1,000,000 in size, or a direction shorter than 0.000001, is
+  sent as no view. Numbers are rounded to 3 decimals, names lose control
+  characters and are cut to 64 characters. Returning false answers no view.
+
+### Game frames for the playtest
+
+The playtest runner has to see your game. It can take a screenshot of the
+window, but on some systems that needs a permission the person running the
+playtest may not have given. Your game can hand the runner its own frames
+instead: register a frame provider next to the time handler, before the
+first `playtest_tick`.
+
+There are two forms. `set_playtest_frame_provider` answers at once: it fills
+a `Playtest_Frame` (the PNG's width, height and bytes) and returns true, or
+returns false for no frame. `set_playtest_deferred_frame_provider` is for a
+game that can only read its screen later in its frame loop, after drawing:
+the SDK hands it a `Playtest_Frame_Delivery`, and the game passes that to
+`playtest_deliver_frame` once, with the frame, when it has it. The answer
+goes to the runner on the next `playtest_tick`.
+
+With raylib, read the screen after drawing and before `EndDrawing`:
+
+```odin
+import rl "vendor:raylib"
+import "vendor:raylib/rlgl"
+
+frame_wanted: Maybe(ravensight.Playtest_Frame_Delivery)
+
+on_frame :: proc(delivery: ravensight.Playtest_Frame_Delivery, user_data: rawptr) {
+	frame_wanted = delivery // the runner asked: send the next drawn frame
+}
+ravensight.set_playtest_deferred_frame_provider(pc, on_frame, nil)
+
+for !rl.WindowShouldClose() {
+	ravensight.playtest_tick(pc, f64(rl.GetFrameTime()) * 1000)
+	update(rl.GetFrameTime() * f32(ravensight.playtest_time_scale(pc)))
+	rl.BeginDrawing()
+	draw_game()
+	if delivery, wanted := frame_wanted.?; wanted {
+		frame_wanted = nil
+		rlgl.DrawRenderBatchActive() // draw what raylib has batched so far
+		image := rl.LoadImageFromScreen()
+		size: i32
+		png := ([^]u8)(rl.ExportImageToMemory(image, ".png", &size))
+		ravensight.playtest_deliver_frame(
+			delivery,
+			ravensight.Playtest_Frame{int(image.width), int(image.height), png[:max(size, 0)]},
+			png != nil && size > 0,
+		)
+		if png != nil {
+			rl.MemFree(png)
+		}
+		rl.UnloadImage(image)
+	}
+	rl.EndDrawing()
+}
+```
+
+* raylib keeps shapes and text in a batch until `EndDrawing`, so without
+  `rlgl.DrawRenderBatchActive()` the image shows only the cleared background.
+* Your game keeps drawing while the runner holds it paused, so frames work
+  while paused and taking one does not run game time.
+* Send the whole drawable area at its pixel size, as the player sees it.
+  `playtest_deliver_frame` copies the bytes before it returns, so you can
+  free them straight after.
+* The runner asks only when the hello offered frames: a provider was
+  registered when the game connected and a time handler was registered too
+  (a game the runner cannot pause offers nothing). Pass `nil` to switch
+  frames off. Registering one form replaces the other.
+* The SDK sends no frame when the provider returns false, gives an image
+  with a side outside 1 to 16,384 pixels, no bytes or more than 16,777,216
+  bytes, or when a deferred provider has not delivered within 2,000 ms of the
+  real time passed to `playtest_tick`. A delivery after that, or a second
+  one, is ignored. Deliver on the game thread, and never after
+  `destroy_playtest_control`.
+* Only the local runner that launched the game reads the frames, over the
+  same loopback channel, in pieces of 36,864 bytes. Nothing is sent to
+  Ravensight, and no frame is taken unless the runner asks.
+
 ## Joining a session from a game server
 
 `session_token(client)` returns the current session token, or `""` until a
@@ -801,6 +988,8 @@ ravensight/
   errors.odin       automatic error capture: the logger, the assertion
                     procedure, the crash file, caps and the trail.
   scrub.odin        the device scrub, pure, tested against the shared vectors.
+  playtest_control.odin  the playtest pause hook: control string, handshake,
+                    time core and a non-blocking loopback socket.
   curl.odin         minimal libcurl foreign binding (multi interface).
   core_test.odin    deterministic tests for every retry path.
   client_test.odin  the public API through a fake transport.
